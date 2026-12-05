@@ -235,7 +235,7 @@ jobs:
     - name: "Install system dependencies"
       run: |
         brew update
-        brew install nasm automake libtool
+        brew install nasm automake libtool mono
 
     - name: "Install molten-vk"
       run: |
