@@ -35,12 +35,42 @@ Prerequisites:
 
 Instructions for Visual Studio 2022:
 
-1. Run `git clone --recursive https://github.com/cemu-project/Cemu`
+1. Run `git clone --recursive https://github.com/BetaZay/Cemu.git` to get this fork.
 2. Open the newly created Cemu directory in Visual Studio using the "Open a local folder" option
 3. In the menu select Project -> Configure CMake. Wait until it is done, this may take a long time
 4. You can now build, run and debug Cemu
 
 Any other IDE should also work as long as it has CMake and MSVC support. CLion and Visual Studio Code have been confirmed to work.
+
+### Physical GamePad on Windows
+
+Cemu builds the bundled Windows AppHook client from `dependencies/barista-apphook`
+with its own MSVC runtime. To develop against a separate Barista checkout, set
+the CMake cache variable `BARISTA_APPHOOK_PROJECT_DIR` to that checkout.
+
+Start a GamePad session in the installed Barista app. In Cemu, open **Options →
+General settings → Barista** and select **Enable Barista GamePad bridge**. This
+tab shows the connection and whether Cemu is receiving input reports. Windows
+discovers the endpoint automatically.
+
+For a fresh Cemu profile, open **Options → Input settings**. Set Controller 1's
+emulated controller to **Wii U GamePad**, then add **Wii U GamePad 1** from the
+**WiiUGamePad** API. Cemu shows its logo on the physical pad while idle and
+sends the title's GamePad screen when it runs.
+
+For a local Vulkan timing run, set `CEMU_BARISTA_CAPTURE_TIMING=1` before
+launch. The portable profile's `log.txt` reports capture times and gaps between
+frame submissions. It also records incoming GX2, OSScreen, or keyboard frame
+spacing before capture, with counts for eligible, rate-limited, and disconnected
+frames. These source records continue while an active title produces frames
+with the AppHook disconnected. Each connection change observed at a source
+frame appears immediately in the log.
+
+Add `CEMU_BARISTA_COMPARE_CAPTURE=1` to time the first 120
+packed 10-bit frames through synchronous capture before switching to asynchronous
+readback. For a codec comparison, set `CEMU_BARISTA_SAMPLE_RGB` to a new local
+file path. After eight seconds of asynchronous capture, Cemu writes four
+consecutive RGB24 frames to that file and logs each frame's dimensions.
 
 ## Linux
 

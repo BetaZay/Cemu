@@ -12,6 +12,8 @@
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
+#include "Cafe/OS/libs/swkbd/swkbd.h"
+#include "Common/BaristaAppHook.h"
 #include "util/helpers/helpers.h"
 
 #include <imgui.h>
@@ -94,10 +96,14 @@ bool LatteHandleOSScreen_DRC()
 
 	const uint32 bufferIndexDRC = bufferDisplayDRC;
 
-	LatteTexture_ReloadData(osScreenDRCTex[bufferIndexDRC]->baseTexture);
+	auto* texture = osScreenDRCTex[bufferIndexDRC]->baseTexture;
+	LatteTexture_ReloadData(texture);
+	// OSScreen presents its CPU framebuffer directly, bypassing the GX2 scanout hook.
+	if (!swkbd_hasKeyboardInputHook() && BaristaAppHook::WantsFrame("OSScreen"))
+		g_renderer->CaptureDrcdFrame(texture->baseView);
 
 	// GamePad screen
-	LatteRenderTarget_copyToBackbuffer(osScreenDRCTex[bufferIndexDRC]->baseTexture->baseView, true);
+	LatteRenderTarget_copyToBackbuffer(texture->baseView, true);
 
 	if (LatteGPUState.osScreen.screen[1].flipExecuteCount != LatteGPUState.osScreen.screen[1].flipRequestCount)
 		LatteGPUState.osScreen.screen[1].flipExecuteCount.store(LatteGPUState.osScreen.screen[1].flipRequestCount);

@@ -144,6 +144,15 @@ endif()
 
 set_property(TARGET CemuWxGui PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# The 256px idle card is rendered from the 1024px artwork in resource/cemu.icns.
+set(idle_logo "${CMAKE_CURRENT_SOURCE_DIR}/../../resource/embedded/barista-idle-logo.png")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${idle_logo}")
+file(READ "${idle_logo}" idle_logo_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1,\n" idle_logo_bytes "${idle_logo_hex}")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/BaristaIdleLogo.h"
+  CONTENT "static constexpr unsigned char kBaristaIdleLogo[] = {\n${idle_logo_bytes}};\n")
+set_property(SOURCE CemuApp.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
+
 cemu_use_precompiled_header(CemuWxGui)
 
 

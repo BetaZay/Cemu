@@ -1090,7 +1090,7 @@ wxPanel* GeneralSettings2::AddBaristaPage(wxNotebook* notebook)
 		auto* box = new wxStaticBox(panel, wxID_ANY, _("About Barista"));
 		auto* box_sizer = new wxStaticBoxSizer(box, wxVERTICAL);
 
-		auto* desc = new wxStaticText(box, wxID_ANY, _("Barista is a Linux companion application that connects a physical Wii U GamePad to your PC wirelessly.\nIt manages GamePad pairing, 5 GHz Wi-Fi access point streaming, and input reception."));
+		auto* desc = new wxStaticText(box, wxID_ANY, _("Barista connects a physical Wii U GamePad to your PC over 5 GHz Wi-Fi and manages pairing."));
 		box_sizer->Add(desc, 0, wxALL, 5);
 
 		auto* link = new wxHyperlinkCtrl(box, wxID_ANY, _("Download Barista on GitHub"), "https://github.com/BetaZay/Barista");
@@ -1105,7 +1105,7 @@ wxPanel* GeneralSettings2::AddBaristaPage(wxNotebook* notebook)
 		auto* box_sizer = new wxStaticBoxSizer(box, wxVERTICAL);
 
 		m_barista_enabled = new wxCheckBox(box, wxID_ANY, _("Enable Barista GamePad bridge"));
-		m_barista_enabled->SetToolTip(_("Connects Cemu to the Barista daemon via Unix domain socket for GamePad video, audio, and input streaming."));
+		m_barista_enabled->SetToolTip(_("Connects Cemu to the Barista daemon for GamePad video, audio, and input streaming."));
 		m_barista_enabled->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
 			UpdateBaristaStatus();
 		});
@@ -1114,6 +1114,7 @@ wxPanel* GeneralSettings2::AddBaristaPage(wxNotebook* notebook)
 		main_sizer->Add(box_sizer, 0, wxEXPAND | wxALL, 5);
 	}
 
+#if !BOOST_OS_WINDOWS
 	// Box 2: Socket Location
 	{
 		auto* box = new wxStaticBox(panel, wxID_ANY, _("Socket Location"));
@@ -1147,6 +1148,7 @@ wxPanel* GeneralSettings2::AddBaristaPage(wxNotebook* notebook)
 		main_sizer->Add(box_sizer, 0, wxEXPAND | wxALL, 5);
 	}
 
+#endif
 	// Box 3: Status & Diagnostics
 	{
 		auto* box = new wxStaticBox(panel, wxID_ANY, _("Status & Diagnostics"));
@@ -1159,7 +1161,7 @@ wxPanel* GeneralSettings2::AddBaristaPage(wxNotebook* notebook)
 		m_barista_status_conn = new wxStaticText(box, wxID_ANY, _("Checking..."));
 		grid->Add(m_barista_status_conn, 0, wxALIGN_CENTER_VERTICAL | wxEXPAND);
 
-		grid->Add(new wxStaticText(box, wxID_ANY, _("Socket file:")), 0, wxALIGN_CENTER_VERTICAL);
+		grid->Add(new wxStaticText(box, wxID_ANY, _("Endpoint:")), 0, wxALIGN_CENTER_VERTICAL);
 		m_barista_status_sock_file = new wxStaticText(box, wxID_ANY, _("-"));
 		grid->Add(m_barista_status_sock_file, 0, wxALIGN_CENTER_VERTICAL | wxEXPAND);
 
@@ -1192,8 +1194,8 @@ wxPanel* GeneralSettings2::AddBaristaPage(wxNotebook* notebook)
 		main_sizer->Add(box_sizer, 0, wxEXPAND | wxALL, 5);
 	}
 
-#if !BOOST_OS_LINUX
-	auto* notice = new wxStaticText(panel, wxID_ANY, _("Note: The Barista GamePad bridge is only supported on Linux."));
+#if !BOOST_OS_LINUX && !BOOST_OS_WINDOWS
+	auto* notice = new wxStaticText(panel, wxID_ANY, _("The Barista GamePad bridge supports Linux and Windows."));
 	main_sizer->Add(notice, 0, wxALL, 10);
 	m_barista_enabled->Disable();
 	m_barista_socket_path->Disable();
@@ -2646,8 +2648,8 @@ void GeneralSettings2::UpdateBaristaStatus()
 	if (!m_barista_status_conn)
 		return;
 
-#if !BOOST_OS_LINUX
-	m_barista_status_conn->SetLabel(_("Unsupported (Linux only)"));
+#if !BOOST_OS_LINUX && !BOOST_OS_WINDOWS
+	m_barista_status_conn->SetLabel(_("Unsupported on this platform"));
 	m_barista_status_conn->SetForegroundColour(wxColour(128, 128, 128));
 	m_barista_status_sock_file->SetLabel(_("Not available on this platform"));
 	m_barista_status_session->SetLabel(_("Inactive"));
@@ -2680,6 +2682,10 @@ void GeneralSettings2::UpdateBaristaStatus()
 		else
 			m_barista_status_session->SetLabel(_("Idle (displaying logo on GamePad)"));
 
+#if BOOST_OS_WINDOWS
+		m_barista_status_input->SetLabel(status.inputAvailable ? _("Receiving GamePad input") : _("Waiting for GamePad input..."));
+		m_barista_status_stats->SetLabel(_("-"));
+#else
 		if (status.lastInputMsAgo >= 0 && status.lastInputMsAgo < 2000)
 			m_barista_status_input->SetLabel(formatWxString(_("Receiving reports (last report {} ms ago)"), status.lastInputMsAgo));
 		else if (status.inputReportsReceived > 0)
@@ -2689,6 +2695,7 @@ void GeneralSettings2::UpdateBaristaStatus()
 
 		m_barista_status_stats->SetLabel(formatWxString(_("Frames sent: {} | Audio chunks: {} | Input reports: {}"),
 			status.framesSent, status.audioChunksSent, status.inputReportsReceived));
+#endif
 	}
 	else
 	{
@@ -2708,6 +2715,9 @@ void GeneralSettings2::UpdateBaristaStatus()
 			m_barista_status_conn->SetForegroundColour(wxColour(200, 0, 0));
 		}
 
+#if BOOST_OS_WINDOWS
+		m_barista_status_sock_file->SetLabel(_("Waiting for a Barista GamePad session"));
+#else
 		std::error_code ec;
 		bool fileExists = !effectivePath.empty() && fs::exists(wxHelper::MakeFSPath(effectivePath), ec);
 
@@ -2719,6 +2729,7 @@ void GeneralSettings2::UpdateBaristaStatus()
 			m_barista_status_sock_file->SetLabel(formatWxString(_("Found socket, waiting for connection ({})"), wxString::FromUTF8(effectivePath)));
 		else
 			m_barista_status_sock_file->SetLabel(formatWxString(_("Socket file not found ({})"), wxString::FromUTF8(effectivePath)));
+#endif
 
 		if (!status.rejectionReason.empty() || !status.lockHolder.empty())
 		{
@@ -2770,7 +2781,7 @@ void GeneralSettings2::OnBaristaReconnect(wxCommandEvent& event)
 {
 	auto& config = GetConfig();
 	config.barista.enabled = m_barista_enabled->IsChecked();
-	config.barista.socket_path = m_barista_socket_path->GetValue().utf8_string();
+	if (m_barista_socket_path) config.barista.socket_path = m_barista_socket_path->GetValue().utf8_string();
 
 	BaristaAppHook::Reconfigure(config.barista.socket_path.GetValue(), config.barista.enabled.GetValue());
 	BaristaAppHook::Reconnect();

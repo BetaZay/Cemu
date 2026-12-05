@@ -55,6 +55,8 @@ jobs:
       next_version_minor: ${{ needs.calculate-version.outputs.next_version_minor }}
   deploy:
     name: Deploy release
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     needs: [call-release-build, calculate-version]
     steps:
@@ -63,21 +65,11 @@ jobs:
           fetch-depth: 0
 
       - name: Generate changelog
-        id: generate_changelog
         run: |
-          CHANGELOG=""
-          if [ -n "${{ github.event.inputs.changelog0 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog0 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog1 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog1 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog2 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog2 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog3 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog3 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog4 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog4 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog5 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog5 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog6 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog6 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog7 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog7 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog8 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog8 }}\n"; fi
-          if [ -n "${{ github.event.inputs.changelog9 }}" ]; then CHANGELOG="$CHANGELOG- ${{ github.event.inputs.changelog9 }}\n"; fi
-          echo -e "$CHANGELOG"
-          echo "RELEASE_BODY=$CHANGELOG" >> $GITHUB_ENV
+          echo '**Changelog:**' > release-notes.md
+          jq -r '.inputs as $i | range(0; 10) | $i["changelog" + tostring] | select(. != null and . != "") | "- " + .' \
+            "$GITHUB_EVENT_PATH" >> release-notes.md
+
       - uses: actions/download-artifact@v8
         with:
           name: cemu-bin-linux-x64
@@ -121,12 +113,21 @@ jobs:
           ls ./
           ls ./bin/
           cp -R ./bin ./${{ env.CEMU_FOLDER_NAME }}
-          mv cemu-bin-windows-x64/Cemu.exe ./${{ env.CEMU_FOLDER_NAME }}/Cemu.exe
+          cp cemu-bin-windows-x64/Cemu.exe ./${{ env.CEMU_FOLDER_NAME }}/Cemu.exe
           zip -9 -r upload/cemu-${{ env.CEMU_VERSION }}-windows-x64.zip ${{ env.CEMU_FOLDER_NAME }}
           rm -r ./${{ env.CEMU_FOLDER_NAME }}
 
       - name: Create release from windows-installer
         run: cp cemu-installer-windows-x64/cemu-${{ env.CEMU_VERSION }}-windows-x64-installer.exe upload/cemu-${{ env.CEMU_VERSION }}-windows-x64-installer.exe
+
+      - name: Verify Windows release downloads
+        run: |
+          archive="upload/cemu-${CEMU_VERSION}-windows-x64.zip"
+          installer="upload/cemu-${CEMU_VERSION}-windows-x64-installer.exe"
+          unzip -tq "$archive"
+          unzip -p "$archive" "$CEMU_FOLDER_NAME/Cemu.exe" | cmp - cemu-bin-windows-x64/Cemu.exe
+          test -s "$installer"
+          cmp "$installer" "cemu-installer-windows-x64/${installer##*/}"
 
       - name: Create appimage
         run: |
@@ -152,13 +153,9 @@ jobs:
             cp $bin_dir/Cemu.dmg ../upload/cemu-${{ env.CEMU_VERSION }}-macos-12-$arch.dmg
           done
 
-      - name: Create release
+      - name: Create draft GitHub release with all platform downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          wget -O ghr.tar.gz https://github.com/tcnksm/ghr/releases/download/v0.15.0/ghr_v0.15.0_linux_amd64.tar.gz
-          tar xvzf ghr.tar.gz; rm ghr.tar.gz
-          echo "[INFO] Release tag: v${{ env.CEMU_VERSION }}"
-          CHANGELOG_UNESCAPED=$(printf "%s\n" "${{ env.RELEASE_BODY }}" | sed 's/\\n/\n/g')          
-          RELEASE_BODY=$(printf "%s\n%s" \
-            "**Changelog:**" \
-            "$CHANGELOG_UNESCAPED")
-          ghr_v0.15.0_linux_amd64/ghr -draft -t ${{ secrets.GITHUB_TOKEN }} -n "Cemu ${{ env.CEMU_VERSION }}" -b "$RELEASE_BODY" "v${{ env.CEMU_VERSION }}" ./upload
+          gh release create "v$CEMU_VERSION" --draft --target "$GITHUB_SHA" \
+            --title "Cemu $CEMU_VERSION" --notes-file release-notes.md upload/*

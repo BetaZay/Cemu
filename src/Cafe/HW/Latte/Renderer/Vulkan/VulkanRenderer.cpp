@@ -1,5 +1,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Common/BaristaAppHook.h"
+#include <fstream>
+#include "Cafe/OS/libs/swkbd/swkbd.h"
 #include "imgui/DrcdOverlay.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
@@ -964,8 +966,258 @@ bool VulkanRenderer::IsPadWindowActive()
 	return IsSwapchainInfoValid(false);
 }
 
+namespace
+{
+	struct GamePadCaptureTiming
+	{
+		const bool enabled = [] { const char* v = std::getenv("CEMU_BARISTA_CAPTURE_TIMING"); return v && std::strcmp(v, "1") == 0; }();
+		const bool compare = [] { const char* v = std::getenv("CEMU_BARISTA_COMPARE_CAPTURE"); return v && std::strcmp(v, "1") == 0; }();
+		uint32 baselineFrames{};
+		int64_t baselineTotalUs{}, baselineMaxUs{};
+		uint32 published{}, captured{}, dropped{}, allocations{};
+		int64_t totalReadyUs{}, maxReadyUs{}, totalRgbUs{}, maxRgbUs{}, maxPublishUs{};
+	};
+	GamePadCaptureTiming& CaptureTiming()
+	{
+		static GamePadCaptureTiming stats;
+		return stats;
+	}
+}
+
+void VulkanRenderer::FreeGamePadReadback(GamePadReadback& slot)
+{
+	if (slot.conversionImage) vkDestroyImage(m_logicalDevice, slot.conversionImage, nullptr);
+	if (slot.conversionMemory) vkFreeMemory(m_logicalDevice, slot.conversionMemory, nullptr);
+	if (slot.mapped) vkUnmapMemory(m_logicalDevice, slot.memory);
+	if (slot.buffer) vkDestroyBuffer(m_logicalDevice, slot.buffer, nullptr);
+	if (slot.memory) vkFreeMemory(m_logicalDevice, slot.memory, nullptr);
+	slot = {};
+}
+
+bool VulkanRenderer::CreateReadbackImage(VkFormat src, VkFormat dst, uint32 width, uint32 height, VkImage& image, VkDeviceMemory& memory)
+{
+	VkFormatProperties props{};
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, src, &props);
+	if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return false;
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, dst, &props);
+	if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return false;
+	VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	info.imageType = VK_IMAGE_TYPE_2D;
+	info.format = dst;
+	info.extent = {width, height, 1};
+	info.mipLevels = info.arrayLayers = 1;
+	info.samples = VK_SAMPLE_COUNT_1_BIT;
+	info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	VkImage candidate{};
+	if (vkCreateImage(m_logicalDevice, &info, nullptr, &candidate) != VK_SUCCESS) return false;
+	VkMemoryRequirements requirements{};
+	vkGetImageMemoryRequirements(m_logicalDevice, candidate, &requirements);
+	VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	alloc.allocationSize = requirements.size;
+	VkDeviceMemory allocation{};
+	if (memoryManager->FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, alloc.memoryTypeIndex) &&
+		vkAllocateMemory(m_logicalDevice, &alloc, nullptr, &allocation) == VK_SUCCESS)
+	{
+		if (vkBindImageMemory(m_logicalDevice, candidate, allocation, 0) == VK_SUCCESS)
+		{
+			image = candidate;
+			memory = allocation;
+			return true;
+		}
+		vkFreeMemory(m_logicalDevice, allocation, nullptr);
+	}
+	vkDestroyImage(m_logicalDevice, candidate, nullptr);
+	return false;
+}
+
+void VulkanRenderer::BlitReadbackImage(LatteTextureViewVk* view, VkImage destination, uint32 width, uint32 height)
+{
+	auto* source = view->GetBaseImage();
+	VkImageBlit blit{};
+	blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, static_cast<uint32>(view->firstSlice), 1};
+	blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+	blit.dstOffsets[1] = blit.srcOffsets[1] = {static_cast<int32_t>(width), static_cast<int32_t>(height), 1};
+	VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	// The complete destination is overwritten, and reuse only occurs after its previous fence.
+	barrier_image<TRANSFER_READ, TRANSFER_WRITE>(destination, range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	barrier_image<IMAGE_READ | IMAGE_WRITE | ANY_TRANSFER, TRANSFER_READ>(source, blit.srcSubresource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	vkCmdBlitImage(m_state.currentCommandBuffer, source->GetImageObj()->m_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	               destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+	barrier_image<TRANSFER_WRITE, TRANSFER_READ>(destination, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+	barrier_image<TRANSFER_READ, IMAGE_READ | IMAGE_WRITE | ANY_TRANSFER>(source, blit.srcSubresource, VK_IMAGE_LAYOUT_GENERAL);
+}
+
+void VulkanRenderer::QueueGamePadReadback(LatteTextureView* textureView, VkFormat format, uint32 width, uint32 height)
+{
+	if (CaptureTiming().enabled) ++CaptureTiming().captured;
+	auto slot = std::find_if(m_gamePadReadbacks.begin(), m_gamePadReadbacks.end(), [](const auto& s) { return !s.pending; });
+	if (slot == m_gamePadReadbacks.end() || !width || !height || width > 8192 || height > 8192)
+	{
+		if (CaptureTiming().enabled) ++CaptureTiming().dropped;
+		return;
+	}
+	const bool convert = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+	const uint32 channels = format == VK_FORMAT_R8G8B8_UNORM ? 3 : 4;
+	const VkDeviceSize size = VkDeviceSize(width) * height * channels;
+	if (slot->capacity < size)
+	{
+		if (std::chrono::steady_clock::now() < m_retryGamePadAllocation) return;
+		FreeGamePadReadback(*slot);
+		VkBuffer buffer{};
+		VkDeviceMemory memory{};
+		constexpr auto required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		if (!memoryManager->CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, buffer, memory) &&
+			!memoryManager->CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, required, buffer, memory))
+		{
+			if (CaptureTiming().enabled) cemuLog_log(LogType::Force, "Barista Vulkan could not allocate readback for {}x{} format {}", width, height, int(format));
+			m_retryGamePadAllocation = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			return;
+		}
+		slot->buffer = buffer;
+		slot->memory = memory;
+		if (vkMapMemory(m_logicalDevice, memory, 0, VK_WHOLE_SIZE, 0, &slot->mapped) != VK_SUCCESS)
+		{
+			if (CaptureTiming().enabled) cemuLog_log(LogType::Force, "Barista Vulkan could not map readback for {}x{} format {}", width, height, int(format));
+			slot->mapped = nullptr;
+			FreeGamePadReadback(*slot);
+			m_retryGamePadAllocation = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			return;
+		}
+		slot->capacity = size;
+		if (CaptureTiming().enabled) ++CaptureTiming().allocations;
+	}
+	auto* view = static_cast<LatteTextureViewVk*>(textureView);
+	auto* texture = view->GetBaseImage();
+	VkBufferImageCopy region{};
+	region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, static_cast<uint32>(view->firstSlice), 1};
+	region.imageExtent = {width, height, 1};
+	if (convert)
+	{
+		const auto destinationFormat = LatteGPUState.drcBufferUsesSRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+		if (!slot->conversionImage || slot->conversionSize.width != width || slot->conversionSize.height != height || slot->conversionFormat != destinationFormat)
+		{
+			if (std::chrono::steady_clock::now() < m_retryGamePadAllocation) return;
+			if (slot->conversionImage) vkDestroyImage(m_logicalDevice, slot->conversionImage, nullptr);
+			if (slot->conversionMemory) vkFreeMemory(m_logicalDevice, slot->conversionMemory, nullptr);
+			slot->conversionImage = VK_NULL_HANDLE;
+			slot->conversionMemory = VK_NULL_HANDLE;
+			if (!CreateReadbackImage(format, destinationFormat, width, height, slot->conversionImage, slot->conversionMemory))
+			{
+				if (CaptureTiming().enabled) cemuLog_log(LogType::Force, "Barista Vulkan could not create {}x{} conversion image for format {} to {}", width, height, int(format), int(destinationFormat));
+				m_retryGamePadAllocation = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				return;
+			}
+			slot->conversionSize = {width, height};
+			slot->conversionFormat = destinationFormat;
+			if (CaptureTiming().enabled) ++CaptureTiming().allocations;
+		}
+		BlitReadbackImage(view, slot->conversionImage, width, height);
+		region.imageSubresource.baseArrayLayer = 0;
+		vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, slot->conversionImage, VK_IMAGE_LAYOUT_GENERAL, slot->buffer, 1, &region);
+	}
+	else
+	{
+		barrier_image<ANY_TRANSFER | IMAGE_WRITE, TRANSFER_READ>(texture, region.imageSubresource, VK_IMAGE_LAYOUT_GENERAL);
+		vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, texture->GetImageObj()->m_image, VK_IMAGE_LAYOUT_GENERAL, slot->buffer, 1, &region);
+		barrier_image<TRANSFER_READ, ANY_TRANSFER | IMAGE_WRITE>(texture, region.imageSubresource, VK_IMAGE_LAYOUT_GENERAL);
+	}
+	barrier_bufferRange<TRANSFER_WRITE, HOST_READ>(slot->buffer, 0, size);
+	slot->width = width;
+	slot->height = height;
+	slot->sourceFormat = format;
+	// The blit already performed the display encoding for an sRGB destination.
+	slot->format = convert ? VK_FORMAT_R8G8B8A8_UNORM : format;
+	slot->commandId = GetCurrentCommandBufferId();
+	slot->session = BaristaAppHook::CaptureSession();
+	slot->queuedAt = std::chrono::steady_clock::now();
+	slot->pending = true;
+	++m_pendingGamePadReadbacks;
+	RequestSubmitSoon();
+	RequestSubmitOnIdle();
+}
+
+void VulkanRenderer::PublishGamePadReadback()
+{
+	GamePadReadback* newest = nullptr;
+	for (auto& slot : m_gamePadReadbacks)
+	{
+		if (!slot.pending || !HasCommandBufferFinished(slot.commandId)) continue;
+		slot.pending = false;
+		--m_pendingGamePadReadbacks;
+		if (!newest || slot.queuedAt > newest->queuedAt) newest = &slot;
+	}
+	if (!newest || !newest->session.first || newest->session != BaristaAppHook::CaptureSession() || swkbd_hasKeyboardInputHook()) return;
+	const auto& slot = *newest;
+	auto& stats = CaptureTiming();
+	const auto started = stats.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	const bool srgb = slot.format == VK_FORMAT_R8G8B8_SRGB || slot.format == VK_FORMAT_R8G8B8A8_SRGB;
+	const uint32 stride = (slot.format == VK_FORMAT_R8G8B8A8_SRGB || slot.format == VK_FORMAT_R8G8B8A8_UNORM) ? 4 : 3;
+	const auto* input = static_cast<const uint8*>(slot.mapped);
+	// Large graphics-pack textures only need the samples the GamePad will display.
+	const uint32 width = slot.width > 864 || slot.height > 480 ? 864 : slot.width;
+	const uint32 height = slot.width > 864 || slot.height > 480 ? 480 : slot.height;
+	std::vector<uint8> rgb(size_t(width) * height * 3);
+	static const auto toLinear = [] {
+		std::array<uint8, 256> values{};
+		for (size_t i = 0; i < values.size(); ++i) values[i] = SRGBComponentToRGB(static_cast<uint8>(i));
+		return values;
+	}();
+	std::array<uint32, 864> sourceX{};
+	for (uint32 x = 0; x < width; ++x) sourceX[x] = uint64(x) * slot.width / width * stride;
+	uint8* output = rgb.data();
+	for (uint32 y = 0; y < height; ++y)
+	{
+		const auto* row = input + (uint64(y) * slot.height / height) * slot.width * stride;
+		for (uint32 x = 0; x < width; ++x)
+		{
+			const auto* pixel = row + sourceX[x];
+			for (uint32 c = 0; c < 3; ++c) *output++ = srgb ? toLinear[pixel[c]] : pixel[c];
+		}
+	}
+	// A short opt-in raw reference allows an offline comparison with the codec
+	// using the actual GamePad surface, including its color conversion.
+	static const auto referencePath = [] {
+		const auto* path = std::getenv("CEMU_BARISTA_SAMPLE_RGB");
+		return path ? std::filesystem::u8path(path) : std::filesystem::path{};
+	}();
+	static unsigned sampled = 0;
+	if (!referencePath.empty() && sampled < 4)
+	{
+		static const auto start = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+		if (std::chrono::steady_clock::now() >= start)
+		{
+			static std::ofstream sample(referencePath, std::ios::binary);
+			sample.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+			++sampled;
+			cemuLog_log(LogType::Force, "Barista RGB reference {}/4: {}x{}, {} bytes, write {}", sampled, width, height, rgb.size(), sample.good());
+			if (sampled == 4) sample.close();
+		}
+	}
+	BaristaAppHook::SubmitFrame(std::move(rgb), width, height);
+	if (stats.enabled)
+	{
+		using namespace std::chrono;
+		const auto readyUs = duration_cast<microseconds>(started - slot.queuedAt).count();
+		const auto rgbUs = duration_cast<microseconds>(steady_clock::now() - started).count();
+		stats.totalReadyUs += readyUs; stats.maxReadyUs = std::max<int64_t>(stats.maxReadyUs, readyUs);
+		stats.totalRgbUs += rgbUs; stats.maxRgbUs = std::max<int64_t>(stats.maxRgbUs, rgbUs);
+		stats.maxPublishUs = std::max<int64_t>(stats.maxPublishUs, readyUs + rgbUs);
+		if (++stats.published == 120)
+		{
+			cemuLog_log(LogType::Force, "Barista Vulkan {}x{} format {}: requested {}, published 120, busy/invalid drops {}, queued to publish avg/max {} / {} us, readback ready avg/max {} / {} us, RGB submit avg/max {} / {} us, buffer allocations {}",
+			            slot.width, slot.height, int(slot.sourceFormat), stats.captured, stats.dropped, (stats.totalReadyUs + stats.totalRgbUs) / 120, stats.maxPublishUs, stats.totalReadyUs / 120, stats.maxReadyUs, stats.totalRgbUs / 120, stats.maxRgbUs, stats.allocations);
+			stats.published = stats.captured = stats.dropped = stats.allocations = 0;
+			stats.totalReadyUs = stats.maxReadyUs = stats.totalRgbUs = stats.maxRgbUs = stats.maxPublishUs = 0;
+		}
+	}
+}
+
 void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padView)
 {
+	auto baselineStart = std::chrono::steady_clock::time_point{};
+	if (m_drcdCapture && CaptureTiming().enabled && CaptureTiming().compare && CaptureTiming().baselineFrames < 120)
+		baselineStart = std::chrono::steady_clock::now();
 	// Unlike the window screenshot path, direct DRC scanout can arrive while
 	// a game render pass is open. Copies and layout barriers must be outside it.
 	if (m_drcdCapture)
@@ -1011,123 +1263,36 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 	}
 
 	auto format = baseImageTex->GetFormat();
+	const bool baseline = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && baselineStart != std::chrono::steady_clock::time_point{};
+	if (m_drcdCapture && !baseline && (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || format == VK_FORMAT_R8G8B8A8_UNORM ||
+		format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_R8G8B8_UNORM))
+	{
+		QueueGamePadReadback(texView, format, width, height);
+		return;
+	}
+	if (m_drcdCapture)
+	{
+		for (auto& slot : m_gamePadReadbacks) slot.session = {};
+		if (CaptureTiming().enabled)
+		{
+			static VkFormat previous = VK_FORMAT_UNDEFINED;
+			if (previous != format)
+			{
+				cemuLog_log(LogType::Force, "Barista Vulkan synchronous capture for {}x{} format {}", width, height, int(format));
+				previous = format;
+			}
+		}
+	}
 	if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB && format != VK_FORMAT_R8G8B8_UNORM && format != VK_FORMAT_R8G8B8_SNORM)
 	{
-		VkFormatProperties formatProps;
-		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, format, &formatProps);
-		bool supportsBlit = (formatProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
-
-		const bool dstUsesSRGB = (!padView && LatteGPUState.tvBufferUsesSRGB) || (padView && LatteGPUState.drcBufferUsesSRGB);
-		const auto blitFormat = dstUsesSRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-
-		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, blitFormat, &formatProps);
-		supportsBlit &= (formatProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
-
-		if (!supportsBlit)
+		const bool srgb = padView ? LatteGPUState.drcBufferUsesSRGB : LatteGPUState.tvBufferUsesSRGB;
+		const auto destinationFormat = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+		if (!CreateReadbackImage(format, destinationFormat, width, height, image, imageMemory))
 		{
-			cemuLog_log(LogType::Force, "Screenshot failed: Framebuffer is not in RGB8 format and blitting is unsupported");
+			cemuLog_log(LogType::Force, "Failed to create a Vulkan screenshot conversion image.");
 			return;
 		}
-
-		// convert texture using blitting
-		VkImageCreateInfo imageInfo{};
-		imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-		imageInfo.format = blitFormat;
-		imageInfo.extent = {(uint32)width, (uint32)height, 1};
-		imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-		imageInfo.arrayLayers = 1;
-		imageInfo.mipLevels = 1;
-		imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-		imageInfo.imageType = VK_IMAGE_TYPE_2D;
-		imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-
-		if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &image) != VK_SUCCESS)
-			return;
-
-		VkMemoryRequirements memRequirements;
-		vkGetImageMemoryRequirements(m_logicalDevice, image, &memRequirements);
-
-		VkMemoryAllocateInfo allocInfo{};
-		allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-		allocInfo.allocationSize = memRequirements.size;
-		uint32 memIndex;
-		bool foundMemory = memoryManager->FindMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memIndex);
-		if (!foundMemory)
-		{
-			vkDestroyImage(m_logicalDevice, image, nullptr);
-			cemuLog_log(LogType::Force, "Screenshot request failed due to incompatible vulkan memory types.");
-			return;
-		}
-		allocInfo.memoryTypeIndex = memIndex;
-
-		if (vkAllocateMemory(m_logicalDevice, &allocInfo, nullptr, &imageMemory) != VK_SUCCESS)
-		{
-			vkDestroyImage(m_logicalDevice, image, nullptr);
-			cemuLog_log(LogType::Force, "Screenshot request failed due to failed memory allocation.");
-			return;
-		}
-
-		vkBindImageMemory(m_logicalDevice, image, imageMemory, 0);
-
-		// prepare dst image for blitting
-		{
-			VkImageSubresourceRange range;
-			range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			range.baseMipLevel = 0;
-			range.levelCount = 1;
-			range.baseArrayLayer = 0;
-			range.layerCount = 1;
-			// TRANSFER_READ is here only to silence validation as srcStageMask = 0 is only supported when using synchronization2
-			barrier_image<TRANSFER_READ, TRANSFER_WRITE>(image, range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-		}
-		// prepare src image for blitting
-		{
-			VkImageSubresourceLayers range;
-			range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			range.mipLevel = 0;
-			range.baseArrayLayer = texViewVk->firstSlice;
-			range.layerCount = 1;
-			barrier_image<IMAGE_WRITE | TRANSFER_WRITE, SYNC_OP::TRANSFER_READ>(baseImageTex, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		}
-
-		VkOffset3D blitSize{width, height, 1};
-		VkImageBlit imageBlitRegion{};
-		imageBlitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		imageBlitRegion.srcSubresource.mipLevel = 0;
-		imageBlitRegion.srcSubresource.baseArrayLayer = texViewVk->firstSlice;
-		imageBlitRegion.srcSubresource.layerCount = 1;
-		imageBlitRegion.srcOffsets[1] = blitSize;
-
-		imageBlitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		imageBlitRegion.dstSubresource.mipLevel = 0;
-		imageBlitRegion.dstSubresource.baseArrayLayer = 0;
-		imageBlitRegion.dstSubresource.layerCount = 1;
-		imageBlitRegion.dstOffsets[1] = blitSize;
-
-		// Issue the blit command
-		vkCmdBlitImage(m_state.currentCommandBuffer, dumpImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageBlitRegion, VK_FILTER_NEAREST);
-
-		// dest image to general layout
-		{
-			VkImageSubresourceRange range;
-			range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			range.baseMipLevel = 0;
-			range.levelCount = 1;
-			range.baseArrayLayer = 0;
-			range.layerCount = 1;
-			barrier_image<TRANSFER_WRITE, TRANSFER_READ>(image, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-		}
-		// transition image back
-		{
-			VkImageSubresourceLayers range;
-			range.aspectMask = baseImageTex->GetImageAspect();
-			range.mipLevel = 0;
-			range.baseArrayLayer = texViewVk->firstSlice;
-			range.layerCount = 1;
-			barrier_image<TRANSFER_READ, TRANSFER_WRITE | IMAGE_WRITE>(baseImageTex, range, VK_IMAGE_LAYOUT_GENERAL);
-		}
+		BlitReadbackImage(texViewVk, image, width, height);
 
 		format = VK_FORMAT_R8G8B8A8_UNORM;
 		dumpImage = image;
@@ -1171,8 +1336,22 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 
 	VkBuffer buffer = nullptr;
 	VkDeviceMemory bufferMemory = nullptr;
-	memoryManager->CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, buffer, bufferMemory);
-	vkMapMemory(m_logicalDevice, bufferMemory, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+	const bool allocated = memoryManager->CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, buffer, bufferMemory);
+	if (!allocated || vkMapMemory(m_logicalDevice, bufferMemory, 0, VK_WHOLE_SIZE, 0, &bufferPtr) != VK_SUCCESS)
+	{
+		if (allocated)
+		{
+			vkDestroyBuffer(m_logicalDevice, buffer, nullptr);
+			vkFreeMemory(m_logicalDevice, bufferMemory, nullptr);
+		}
+		if (image)
+		{
+			WaitCommandBufferFinished(GetCurrentCommandBufferId()); // the temporary blit is already recorded
+			vkDestroyImage(m_logicalDevice, image, nullptr);
+			vkFreeMemory(m_logicalDevice, imageMemory, nullptr);
+		}
+		return;
+	}
 
 	// if no blit was necessary a barrier still needs to be inserted and slice may not be zero
 	if (dumpImage == baseImage)
@@ -1182,8 +1361,7 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 	}
 
 	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, dumpImage, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
-
-	SubmitCommandBuffer();
+	barrier_bufferRange<TRANSFER_WRITE, HOST_READ>(buffer, 0, size);
 	WaitCommandBufferFinished(GetCurrentCommandBufferId());
 
 	bool formatValid = true;
@@ -1223,8 +1401,8 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 	}
 
 	vkUnmapMemory(m_logicalDevice, bufferMemory);
-	vkFreeMemory(m_logicalDevice, bufferMemory, nullptr);
 	vkDestroyBuffer(m_logicalDevice, buffer, nullptr);
+	vkFreeMemory(m_logicalDevice, bufferMemory, nullptr);
 
 	if (image)
 		vkDestroyImage(m_logicalDevice, image, nullptr);
@@ -1234,7 +1412,18 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 	if (formatValid)
 	{
 		if (m_drcdCapture)
+		{
 			BaristaAppHook::SubmitFrame(std::move(rgb_data), width, height);
+			if (baseline)
+			{
+				auto& stats = CaptureTiming();
+				const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - baselineStart).count();
+				stats.baselineTotalUs += us;
+				stats.baselineMaxUs = std::max<int64_t>(stats.baselineMaxUs, us);
+				if (++stats.baselineFrames == 120)
+					cemuLog_log(LogType::Force, "Barista Vulkan format {} synchronous baseline over 120 frames: capture to publish avg/max {} / {} us", int(VK_FORMAT_A2B10G10R10_UNORM_PACK32), stats.baselineTotalUs / 120, stats.baselineMaxUs);
+			}
+		}
 		else
 			SaveScreenshot(rgb_data, width, height, !padView);
 	}
@@ -1823,8 +2012,11 @@ void VulkanRenderer::Initialize()
 
 void VulkanRenderer::Shutdown()
 {
+	// Discard pending pictures before draining the old title's command buffers.
+	m_pendingGamePadReadbacks = 0;
 	SubmitCommandBuffer();
 	WaitDeviceIdle();
+	for (auto& slot : m_gamePadReadbacks) FreeGamePadReadback(slot);
 	// stop compilation threads
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();
@@ -2132,6 +2324,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 	}
 	if (finishedCmdBuffers)
 	{
+		if (m_pendingGamePadReadbacks) PublishGamePadReadback();
 		LatteTextureReadback_UpdateFinishedTransfers(false);
 	}
 }
@@ -3033,6 +3226,15 @@ void VulkanRenderer::NotifyLatteCommandProcessorIdle()
 {
 	if (m_submitOnIdle)
 		SubmitCommandBuffer();
+	if (m_pendingGamePadReadbacks)
+	{
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= m_nextGamePadFenceCheck)
+		{
+			m_nextGamePadFenceCheck = now + std::chrono::microseconds(250);
+			ProcessFinishedCommandBuffers();
+		}
+	}
 }
 
 void VulkanBenchmarkPrintResults();

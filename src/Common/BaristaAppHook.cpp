@@ -1,5 +1,7 @@
 #include "Common/BaristaAppHook.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -7,6 +9,10 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+namespace { std::atomic<uint64> nextCaptureClientId{}; }
+#endif
 
 #if BOOST_OS_LINUX
 #include <csignal>
@@ -96,6 +102,8 @@ std::vector<uint8> i420(const Rgb& f)
 
 class Client {
 public:
+	const uint64 captureId = ++nextCaptureClientId;
+	uint64 connectionRevision() const { return connectionCount.load(); }
 	~Client() { stop(); }
 	bool start(std::string p, std::string& e)
 	{
@@ -198,6 +206,7 @@ private:
 			std::lock_guard z(m);
 			rejection_reason.clear();
 		}
+		++connectionCount;
 		linked = true;
 		uint32 id = 0;
 		uint64 sent_logo = 0;
@@ -322,6 +331,7 @@ private:
 	}
 
 	std::atomic_bool stopping = false, linked = false;
+	std::atomic<uint64> connectionCount{};
 	std::atomic<uint64> frames_sent = 0, audio_chunks_sent = 0, input_reports_received = 0;
 	std::jthread worker;
 	std::string path;
@@ -335,6 +345,35 @@ private:
 	uint64 logo_rev = 0;
 };
 
+}
+#elif BOOST_OS_WINDOWS
+#include "api/app_hook.h"
+
+namespace {
+using Clock = std::chrono::steady_clock;
+class Client {
+public:
+	const uint64 captureId = ++nextCaptureClientId;
+	uint64 connectionRevision() const { return hook.connection_revision(); }
+	bool start(const std::string& path, std::string& error) { return hook.start(path, error); }
+	void stop() { hook.stop(); }
+	bool connected() const { return hook.connected(); }
+	void active(bool active) { hook.set_active(active); }
+	void rgb(std::vector<uint8> data, unsigned w, unsigned h, bool idle = false)
+	{
+		hook.submit_rgb(std::move(data), w, h, idle);
+	}
+	void pcm(std::span<const sint16> samples) { hook.submit_pcm(samples); }
+	bool input(std::array<uint8, 128>& report) const { return hook.read_input(report); }
+	std::string get_rejection_reason() const { return hook.rejection_reason(); }
+private:
+	barista::api::AppHook hook{false};
+};
+}
+#endif
+
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+namespace {
 std::atomic<std::shared_ptr<Client>> bridge;
 std::atomic_bool game = false;
 std::atomic_bool s_enabled = true;
@@ -343,11 +382,94 @@ std::string s_configuredPath;
 std::vector<uint8> s_idleCanvas;
 unsigned s_idleWidth = 0, s_idleHeight = 0;
 
+bool CaptureTimingEnabled()
+{
+	static const bool enabled = [] {
+		const auto* value = std::getenv("CEMU_BARISTA_CAPTURE_TIMING");
+		return value && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+void TraceCaptureOpportunity(const char* source, const Client* client, bool connected, bool limited, Clock::time_point now)
+{
+	// Source cadence continues across AppHook disconnects. The GPU and keyboard
+	// producers may run on different threads.
+	thread_local std::string_view previousSource;
+	thread_local Clock::time_point previous{};
+	thread_local std::pair<uint64, uint64> session{};
+	thread_local bool wasConnected = false;
+	thread_local std::array<int64_t, 120> gaps{};
+	thread_local size_t count = 0, limitedCount = 0, disconnectedCount = 0;
+	const std::pair<uint64, uint64> current{client ? client->captureId : 0, client ? client->connectionRevision() : 0};
+	const bool changedSource = previousSource != source;
+	if (changedSource || current != session || connected != wasConnected)
+	{
+		cemuLog_log(LogType::Force, "Barista {} source active: AppHook {}, client {}, connection revision {}", source,
+			connected ? "connected" : (client ? "disconnected" : "unavailable"), current.first, current.second);
+		session = current;
+		wasConnected = connected;
+	}
+	if (changedSource)
+	{
+		previousSource = source;
+		count = limitedCount = disconnectedCount = 0;
+	}
+	else
+	{
+		gaps[count++] = std::chrono::duration_cast<std::chrono::microseconds>(now - previous).count();
+		limitedCount += limited;
+		disconnectedCount += !connected;
+		if (count == gaps.size())
+		{
+			std::sort(gaps.begin(), gaps.end());
+			cemuLog_log(LogType::Force, "Barista {} source: 120 gaps, median {} us, p95 {} us, p99 {} us, max {} us, eligible {}, limited {}, disconnected {}",
+				source, gaps[59], gaps[113], gaps[118], gaps.back(), count - limitedCount - disconnectedCount, limitedCount, disconnectedCount);
+			count = limitedCount = disconnectedCount = 0;
+		}
+	}
+	previous = now;
+}
+
+void TraceFrameSpacing(const Client& client)
+{
+	if (!CaptureTimingEnabled()) return;
+
+	// The renderer and software keyboard can submit pictures on different threads.
+	thread_local std::pair<uint64, uint64> session{};
+	thread_local Clock::time_point previous{};
+	thread_local std::array<int64_t, 120> gaps{};
+	thread_local size_t count = 0;
+	const auto current = std::pair{client.captureId, client.connectionRevision()};
+	const auto now = Clock::now();
+	if (current != session)
+	{
+		session = current;
+		count = 0;
+	}
+	else
+	{
+		gaps[count++] = std::chrono::duration_cast<std::chrono::microseconds>(now - previous).count();
+		if (count == gaps.size())
+		{
+			std::sort(gaps.begin(), gaps.end());
+			cemuLog_log(LogType::Force, "Barista frame submissions: 120 gaps, median {} us, p95 {} us, p99 {} us, max {} us",
+				gaps[59], gaps[113], gaps[118], gaps.back());
+			count = 0;
+		}
+	}
+	previous = now;
+}
+
 std::string ResolveSocketPath(const std::string& custom)
 {
+#if BOOST_OS_WINDOWS
+	return "barista://local";
+#else
 	if (!custom.empty()) return custom;
 	if (auto p = std::getenv("BARISTA_MUG_SOCKET"); p && *p) return p;
 	return "/run/barista/media-" + std::to_string(static_cast<unsigned long>(geteuid())) + ".sock";
+#endif
 }
 }
 #endif
@@ -356,7 +478,9 @@ namespace BaristaAppHook {
 
 std::string GetDefaultSocketPath()
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_WINDOWS
+	return "barista://local";
+#elif BOOST_OS_LINUX
 	return "/run/barista/media-" + std::to_string(static_cast<unsigned long>(geteuid())) + ".sock";
 #else
 	return "";
@@ -365,7 +489,7 @@ std::string GetDefaultSocketPath()
 
 std::string GetEffectiveSocketPath()
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	std::lock_guard lock(s_configMutex);
 	return ResolveSocketPath(s_configuredPath);
 #else
@@ -375,7 +499,7 @@ std::string GetEffectiveSocketPath()
 
 bool IsConnected()
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	auto b = bridge.load();
 	return b && b->connected();
 #else
@@ -386,13 +510,14 @@ bool IsConnected()
 Status GetStatus()
 {
 	Status s;
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	std::lock_guard lock(s_configMutex);
 	s.enabled = s_enabled.load();
 	s.gameActive = game.load();
 	s.configuredSocketPath = s_configuredPath;
 	s.effectiveSocketPath = ResolveSocketPath(s_configuredPath);
 
+#if BOOST_OS_LINUX
 	if (!s.effectiveSocketPath.empty())
 	{
 		struct stat st{};
@@ -406,13 +531,19 @@ Status GetStatus()
 		}
 	}
 
+#endif
 	if (auto b = bridge.load())
 	{
 		s.connected = b->connected();
+#if BOOST_OS_LINUX
 		s.framesSent = b->get_frames_sent();
 		s.audioChunksSent = b->get_audio_chunks_sent();
 		s.inputReportsReceived = b->get_input_reports_received();
 		s.lastInputMsAgo = b->get_last_input_ms();
+#else
+		std::array<uint8, 128> report{};
+		s.inputAvailable = b->input(report);
+#endif
 		s.rejectionReason = b->get_rejection_reason();
 	}
 #endif
@@ -421,7 +552,7 @@ Status GetStatus()
 
 void Reconnect()
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	std::lock_guard lock(s_configMutex);
 	if (!s_enabled.load()) return;
 
@@ -446,7 +577,7 @@ void Reconnect()
 
 void Reconfigure(const std::string& customSocketPath, bool enabled)
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	std::lock_guard lock(s_configMutex);
 	const bool pathChanged = (s_configuredPath != customSocketPath);
 	const bool enabledChanged = (s_enabled.load() != enabled);
@@ -485,7 +616,7 @@ void Reconfigure(const std::string& customSocketPath, bool enabled)
 
 void Initialize(std::vector<uint8> rgb, unsigned w, unsigned h, const std::string& customSocketPath, bool enabled)
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	std::lock_guard lock(s_configMutex);
 	s_idleCanvas = rgb;
 	s_idleWidth = w;
@@ -512,7 +643,7 @@ void Initialize(std::vector<uint8> rgb, unsigned w, unsigned h, const std::strin
 
 void Shutdown()
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	game = false;
 	if (auto b = bridge.exchange({})) b->stop();
 #endif
@@ -520,42 +651,63 @@ void Shutdown()
 
 void SetGameActive(bool a)
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	game = a;
 	if (auto b = bridge.load()) b->active(a);
 #endif
 }
 
-bool WantsFrame()
+bool WantsFrame(const char* source)
 {
-#if BOOST_OS_LINUX
-	if (!s_enabled.load()) return false;
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	if (!s_enabled.load() || !game.load()) return false;
 	auto b = bridge.load();
-	if (!game || !b || !b->connected()) return false;
+	const bool connected = b && b->connected();
+	const bool trace = CaptureTimingEnabled();
+	if (!connected && !trace) return false;
 	static auto last = Clock::time_point{};
-	auto now = Clock::now();
-	if (now - last < std::chrono::milliseconds(14)) return false;
-	last = now;
-	return true;
+	const auto now = Clock::now();
+	const bool limited = connected && now - last < std::chrono::milliseconds(14);
+	if (connected && !limited) last = now;
+	if (trace) TraceCaptureOpportunity(source, b.get(), connected, limited, now);
+	return connected && !limited;
 #else
 	return false;
 #endif
 }
 
+std::pair<uint64, uint64> CaptureSession()
+{
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	if (auto b = bridge.load(); game && s_enabled && b && b->connected())
+		return {b->captureId, b->connectionRevision()};
+#endif
+	return {};
+}
+
 void SubmitFrame(std::vector<uint8> r, unsigned w, unsigned h)
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	if (!s_enabled.load()) return;
-	if (auto b = bridge.load(); b && game) b->rgb(std::move(r), w, h);
+	if (auto b = bridge.load(); b && game)
+	{
+		b->rgb(std::move(r), w, h);
+		TraceFrameSpacing(*b);
+	}
 #endif
 }
 
 void SubmitAudio(std::span<const sint16> s, unsigned c)
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	if (!s_enabled.load()) return;
 	auto b = bridge.load();
 	if (!b || !game || !b->connected() || c < 1 || c > 6 || s.size() % c) return;
+	if (c == 2)
+	{
+		b->pcm(s);
+		return;
+	}
 	std::vector<sint16> o;
 	o.reserve(s.size() / c * 2);
 	for (size_t i = 0; i < s.size(); i += c)
@@ -569,7 +721,7 @@ void SubmitAudio(std::span<const sint16> s, unsigned c)
 
 bool ReadInput(std::array<uint8, 128>& r)
 {
-#if BOOST_OS_LINUX
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 	if (!s_enabled.load()) return false;
 	if (auto b = bridge.load()) return b->input(r);
 #endif

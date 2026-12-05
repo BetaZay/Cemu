@@ -664,6 +664,34 @@ private:
 	uint64 m_numSubmittedCmdBuffers{};
 	uint64 m_countCommandBufferFinished{};
 
+	struct GamePadReadback
+	{
+		VkBuffer buffer{};
+		VkDeviceMemory memory{};
+		void* mapped{};
+		VkDeviceSize capacity{};
+		VkImage conversionImage{};
+		VkDeviceMemory conversionMemory{};
+		VkExtent2D conversionSize{};
+		VkFormat conversionFormat{};
+		VkFormat sourceFormat{};
+		VkFormat format{};
+		uint32 width{}, height{};
+		uint64 commandId{};
+		std::pair<uint64, uint64> session{};
+		std::chrono::steady_clock::time_point queuedAt{};
+		bool pending{};
+	};
+	std::array<GamePadReadback, 2> m_gamePadReadbacks{};
+	unsigned m_pendingGamePadReadbacks{};
+	std::chrono::steady_clock::time_point m_nextGamePadFenceCheck{};
+	std::chrono::steady_clock::time_point m_retryGamePadAllocation{};
+	void QueueGamePadReadback(LatteTextureView* textureView, VkFormat format, uint32 width, uint32 height);
+	void PublishGamePadReadback();
+	void FreeGamePadReadback(GamePadReadback& slot);
+	bool CreateReadbackImage(VkFormat src, VkFormat dst, uint32 width, uint32 height, VkImage& image, VkDeviceMemory& memory);
+	void BlitReadbackImage(LatteTextureViewVk* view, VkImage destination, uint32 width, uint32 height);
+
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number
 	bool m_submitOnIdle{}; // submit current buffer if Latte command processor goes into idle state (no more commands or waiting for externally signaled condition)
