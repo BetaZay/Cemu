@@ -12,7 +12,7 @@
 #include "wxgui/GettingStartedDialog.h"
 #include "input/InputManager.h"
 #include "Common/BaristaAppHook.h"
-#include "resource/embedded/resources.h"
+#include "BaristaIdleLogo.h"
 #include "input/api/SDL/SDLControllerProvider.h"
 #include "wxgui/helpers/wxHelpers.h"
 #include "Cemu/ncrypto/ncrypto.h"
@@ -28,6 +28,7 @@
 #endif
 
 #include <wx/image.h>
+#include <wx/mstream.h>
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
 #include <wx/clipbrd.h>
@@ -381,21 +382,25 @@ bool CemuApp::OnInit()
 	SetTopWindow(m_mainFrame);
 	m_mainFrame->Show();
 	// The connector uses Barista's default per-user socket unless explicitly overridden.
-	// Reuse Cemu's existing logo asset; no external asset path or daemon privilege.
 	{
-		wxImage logo = wxBitmap(wxICON(M_WND_ICON128)).ConvertToImage().Scale(256, 256, wxIMAGE_QUALITY_HIGH);
-		std::vector<uint8> canvas(864 * 480 * 3, 24);
-		if (logo.IsOk())
-			for (unsigned y = 0; y < 256; ++y)
-				for (unsigned x = 0; x < 256; ++x)
+		wxMemoryInputStream logoStream(kBaristaIdleLogo, sizeof(kBaristaIdleLogo));
+		wxImage logo(logoStream, wxBITMAP_TYPE_PNG);
+		constexpr int width = 864, height = 480, background = 24;
+		std::vector<uint8> canvas(width * height * 3, background);
+		if (logo.IsOk() && logo.GetWidth() <= width && logo.GetHeight() <= height)
+			for (int y = 0; y < logo.GetHeight(); ++y)
+				for (int x = 0; x < logo.GetWidth(); ++x)
 				{
-					if (logo.IsTransparent(x, y)) continue;
-					const size_t src = (y * 256 + x) * 3;
-					const size_t dst = ((y + 112) * 864 + x + 304) * 3;
-					std::copy_n(logo.GetData() + src, 3, canvas.data() + dst);
+					const int pixel = y * logo.GetWidth() + x;
+					const int alpha = logo.HasAlpha() ? logo.GetAlpha()[pixel] : 255;
+					const int dstX = x + (width - logo.GetWidth()) / 2;
+					const int dstY = y + (height - logo.GetHeight()) / 2;
+					for (int c = 0; c < 3; ++c)
+						canvas[(dstY * width + dstX) * 3 + c] =
+							(logo.GetData()[pixel * 3 + c] * alpha + background * (255 - alpha) + 127) / 255;
 				}
 		const auto& cemuConfig = GetConfig();
-		BaristaAppHook::Initialize(std::move(canvas), 864, 480, cemuConfig.barista.socket_path.GetValue(), cemuConfig.barista.enabled.GetValue());
+		BaristaAppHook::Initialize(std::move(canvas), width, height, cemuConfig.barista.socket_path.GetValue(), cemuConfig.barista.enabled.GetValue());
 	}
 
 #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND

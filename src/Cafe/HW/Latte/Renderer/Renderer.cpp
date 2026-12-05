@@ -27,7 +27,7 @@ void DrcdOverlay::PublishKeyboard(bool mainWindow)
 		wasPublished = false;
 		return;
 	}
-	if (!BaristaAppHook::WantsFrame()) return;
+	if (!BaristaAppHook::WantsFrame("keyboard")) return;
 	auto* data = ImGui::GetDrawData();
 	if (!data) return;
 	unsigned char* alpha = nullptr;

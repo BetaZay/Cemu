@@ -70,6 +70,21 @@ endif()
 # CemuCommon always builts the precompiled header
 target_precompile_headers(CemuCommon PRIVATE precompiled.h)
 target_include_directories(CemuCommon PUBLIC "../")
+if(WIN32 AND NOT TARGET drc_ipc)
+    set(BARISTA_APPHOOK_PROJECT_DIR "" CACHE PATH "Optional Barista checkout for Windows AppHook development")
+    set(apphook_dir "${CMAKE_SOURCE_DIR}/dependencies/barista-apphook")
+    if(BARISTA_APPHOOK_PROJECT_DIR)
+        set(apphook_dir "${BARISTA_APPHOOK_PROJECT_DIR}/core")
+    endif()
+    add_library(drc_ipc STATIC
+        "${apphook_dir}/api/app_hook_windows.cpp"
+        "${apphook_dir}/api/app_hook_windows_discovery.cpp"
+        "${apphook_dir}/api/app_hook_pixels.cpp")
+    target_include_directories(drc_ipc PUBLIC "${apphook_dir}")
+    target_compile_features(drc_ipc PUBLIC cxx_std_20)
+    target_link_libraries(drc_ipc PRIVATE ws2_32 bcrypt advapi32 windowsapp)
+    set_property(TARGET drc_ipc PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 if(TARGET drc_ipc)
 	target_link_libraries(CemuCommon PRIVATE drc_ipc)
 endif()

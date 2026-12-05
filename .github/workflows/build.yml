@@ -187,6 +187,7 @@ jobs:
       run: Rename-Item bin/Cemu_release.exe Cemu.exe
 
     - name: Build NSIS Installer
+      if: inputs.next_version_major != ''
       shell: cmd
       run: |
         cd src\resource
@@ -197,12 +198,15 @@ jobs:
       with:
         name: cemu-bin-windows-x64
         path: ./bin/Cemu.exe
+        if-no-files-found: error
 
     - name: Upload NSIS Installer
+      if: inputs.next_version_major != ''
       uses: actions/upload-artifact@v6
       with:
         name: cemu-installer-windows-x64
         path: ./src/resource/cemu-${{ inputs.next_version_major }}.${{ inputs.next_version_minor }}-windows-x64-installer.exe
+        if-no-files-found: error
 
   build-macos:
     runs-on: macos-14
