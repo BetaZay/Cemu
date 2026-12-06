@@ -1,5 +1,9 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Common/BaristaAppHook.h"
+#include "Cafe/OS/libs/nn_nfp/nn_nfp.h"
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+#include "Cafe/OS/libs/nn_nfp/BaristaAmiibo.h"
+#endif
 #include "WindowSystem.h"
 #include "Cafe/OS/libs/gx2/GX2.h"
 #include "Cafe/GameProfile/GameProfile.h"
@@ -1014,6 +1018,10 @@ namespace CafeSystem
 		if(!sSystemRunning)
 			return;
         coreinit::OSSchedulerEnd();
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+        PhysicalAmiibo::Reset();
+#endif
+        nnNfp_reset();
         Latte_Stop();
         // reset Cafe OS userspace modules
         snd_core::reset();

@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <vector>
 #include <utility>
@@ -37,6 +39,34 @@ bool ReadInput(std::array<uint8, 128>& report);
 MotionSample ReadMotion();
 // Reads one GamePad touchscreen contact in normalized screen coordinates.
 bool ReadTouch(float& x, float& y);
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+struct AmiiboScanResult
+{
+	std::vector<uint8> pages;
+	uint32 generation{};
+	std::string serviceSession;
+	std::string error;
+	std::chrono::milliseconds retryAfter{};
+	bool canWrite = false;
+	bool noTag = false;
+};
+AmiiboScanResult ScanAmiibo(std::stop_token stop, std::pair<uint64, uint64> session);
+AmiiboScanResult CheckAmiiboPresence(std::stop_token stop, std::pair<uint64, uint64> session, const std::string& serviceSession);
+struct AmiiboWriteResult
+{
+	std::string error;
+	uint32 generation{};
+};
+AmiiboWriteResult WriteAmiibo(std::stop_token stop, std::pair<uint64, uint64> session,
+	const std::string& serviceSession, uint32 generation, std::span<const uint8> expected,
+	std::span<const uint8> replacement);
+#endif
+#if BOOST_OS_LINUX
+std::string StartLinuxSession(const std::string& interfaceName, std::stop_token stop);
+bool HasLinuxSession();
+bool CanScanLinuxAmiibo();
+void ReleaseLinuxSession();
+#endif
 
 std::string GetDefaultSocketPath();
 std::string GetEffectiveSocketPath();

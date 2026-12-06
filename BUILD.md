@@ -59,6 +59,14 @@ sends the title's GamePad screen when it runs. **Settings → Use motion** is on
 by default for this input device. Games receive its gyroscope and accelerometer
 through the emulated Wii U GamePad.
 
+Open the game's amiibo screen and hold the figure against the GamePad's NFC reader.
+Cemu starts the reader when the game requests detection and renews a timed-out
+scan while the game is still waiting. Keep the same figure on the reader until
+the game confirms its save. Barista reads the written data back before Cemu
+reports success. This requires an active AppHook connection and a Barista service
+and GamePad backend with NFC write support. Older scan-only backends can still
+read figures. **NFC → Retry physical amiibo scan** retries a failed read.
+
 For a local Vulkan timing run, set `CEMU_BARISTA_CAPTURE_TIMING=1` before
 launch. The portable profile's `log.txt` reports capture times and gaps between
 frame submissions. It also records incoming GX2, OSScreen, or keyboard frame
@@ -80,10 +88,10 @@ To compile Cemu, a recent enough compiler and STL with C++20 support is required
 ### Dependencies
 
 #### For Arch and derivatives:
-`sudo pacman -S --needed base-devel bluez-libs clang cmake freeglut git glm gtk3 libgcrypt libpulse libsecret linux-headers llvm nasm ninja systemd unzip zip`
+`sudo pacman -S --needed base-devel bluez-libs clang cmake dbus freeglut git glm gtk3 libgcrypt libpulse libsecret linux-headers llvm nasm ninja systemd unzip zip`
 
 #### For Debian, Ubuntu and derivatives:
-`sudo apt install -y cmake curl clang-15 freeglut3-dev git libbluetooth-dev libgcrypt20-dev libglm-dev libgtk-3-dev libpulse-dev libsecret-1-dev libsystemd-dev libtool nasm ninja-build`
+`sudo apt install -y cmake curl clang-15 freeglut3-dev git libbluetooth-dev libdbus-1-dev libgcrypt20-dev libglm-dev libgtk-3-dev libpulse-dev libsecret-1-dev libsystemd-dev libtool nasm ninja-build`
 
 You may also need to install `libusb-1.0-0-dev` as a workaround for an issue with the vcpkg hidapi package.
 
@@ -91,7 +99,7 @@ At Step 3 in [Build Cemu using cmake and clang](#build-cemu-using-cmake-and-clan
    `cmake -S . -B build -DCMAKE_BUILD_TYPE=release -DCMAKE_C_COMPILER=/usr/bin/clang-15 -DCMAKE_CXX_COMPILER=/usr/bin/clang++-15 -G Ninja -DCMAKE_MAKE_PROGRAM=/usr/bin/ninja`
 
 #### For Fedora and derivatives:
-`sudo dnf install bluez-libs-devel clang cmake cubeb-devel freeglut-devel git glm-devel gtk3-devel kernel-headers libgcrypt-devel libsecret-devel libtool libusb1-devel llvm nasm ninja-build perl-core systemd-devel wayland-protocols-devel zlib-devel zlib-static`
+`sudo dnf install bluez-libs-devel clang cmake cubeb-devel dbus-devel freeglut-devel git glm-devel gtk3-devel kernel-headers libgcrypt-devel libsecret-devel libtool libusb1-devel llvm nasm ninja-build perl-core systemd-devel wayland-protocols-devel zlib-devel zlib-static`
 
 ### Build Cemu
 
@@ -106,13 +114,40 @@ cmake --build build
 
 #### Physical GamePad through drcd (Linux)
 
-Start a GamePad session in Barista when using the physical Wii U GamePad.
-Cemu builds its Linux AppHook connector from this repository and runs as the
-desktop user. Select **WiiUGamePad** in Input settings and enable **Use motion**
-for the physical pad. The client
-automatically uses Barista's default per-user endpoint,
-`/run/barista/media-<uid>.sock`; `BARISTA_MUG_SOCKET` remains an optional override
-for development.
+Pair the GamePad in Barista. In Cemu's Input settings, select **WiiUGamePad**
+and enable **Use motion** for the physical pad. Cemu runs as the desktop user
+and connects to `/run/barista/media-<uid>.sock` by default.
+`BARISTA_MUG_SOCKET` can override the media endpoint for development.
+
+With a Barista backend that supports NFC over AppHook, start the paired GamePad
+session in Barista or Cemu. In Cemu, enable the bridge under **Options → General
+settings → Barista**. Open the game's amiibo screen and hold the figure against
+the reader. Cemu starts scanning when the game asks. For saves, keep the same
+figure in place until the game confirms the write. **NFC → Retry physical amiibo
+scan** retries a failed read.
+
+To start the session in Cemu, select **Start GamePad session…** and choose the
+wireless adapter you paired with. Cemu can also use the D-Bus NFC interface
+with backends that only expose NFC to the session owner. Closing General settings
+keeps the session running. **Stop GamePad session**, disabling the bridge, or
+exiting Cemu releases a session started by Cemu.
+
+You can also start a paired GamePad session and launch a game from the terminal.
+Replace `wlan1` with the adapter paired in Barista. Cemu enables the default
+bridge for this invocation and releases the session on exit.
+
+```sh
+./bin/Cemu_release --barista-interface wlan1 -g "/path/to/Smash.wua"
+```
+
+The NFC regression test uses an isolated D-Bus and a simulated Barista service.
+It requires `dbus-run-session`, Python D-Bus bindings, and PyGObject
+(`dbus-daemon python3-dbus python3-gi` on Debian and Ubuntu).
+
+```sh
+cmake --build build --target CemuBaristaLinuxNfcTests
+/usr/bin/python3 src/Common/test_barista_linux_nfc.py ./build/src/Common/CemuBaristaLinuxNfcTests
+```
 
 The Linux motion test runs a local AppHook peer and checks the values returned
 by Cemu's Wii U motion handler, including sequence rollover and reconnect.

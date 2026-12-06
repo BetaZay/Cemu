@@ -3,6 +3,10 @@
 #include <wx/collpane.h>
 #include <wx/propgrid/propgrid.h>
 #include <Cafe/Account/Account.h>
+#if BOOST_OS_LINUX
+#include <future>
+#include <stop_token>
+#endif
 
 class wxCheckBox;
 class wxChoice;
@@ -145,12 +149,19 @@ private:
 	void ApplyConfig();
 
 	// Barista
+	void StoreBaristaSettings();
 	void UpdateBaristaStatus();
 	void OnBaristaSocketBrowse(wxCommandEvent& event);
 	void OnBaristaSocketDefault(wxCommandEvent& event);
 	void OnBaristaReconnect(wxCommandEvent& event);
 	void OnBaristaRefresh(wxCommandEvent& event);
 	void OnBaristaTimer(wxTimerEvent& event);
+#if BOOST_OS_LINUX
+	void OnBaristaSession(wxCommandEvent& event);
+	wxButton* m_barista_session_button = nullptr;
+	std::future<std::string> m_barista_start;
+	std::stop_source m_barista_start_cancel;
+#endif
 
 	wxCheckBox* m_barista_enabled = nullptr;
 	wxTextCtrl* m_barista_socket_path = nullptr;

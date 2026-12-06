@@ -57,6 +57,11 @@ void PutLE(uint8* bytes, uint32 value, size_t count)
 	for (size_t i = 0; i < count; ++i) bytes[i] = static_cast<uint8>(value >> (8 * i));
 }
 
+uint32 GetLE(const uint8* bytes)
+{
+	return uint32(bytes[0]) | uint32(bytes[1]) << 8 | uint32(bytes[2]) << 16 | uint32(bytes[3]) << 24;
+}
+
 // Independent physical-report fixture, including non-neutral buttons and stick data.
 Report MakeReport(uint16 sequence)
 {
@@ -125,6 +130,46 @@ public:
 		WaitFor([&] { return BaristaAppHook::GetStatus().inputReportsReceived > received; }, "Cemu did not receive report");
 	}
 
+	void AdvertiseNfc(uint32 flags)
+	{
+		std::array<uint8, 20> packet{};
+		PutLE(packet.data(), 0x3147554d, 4);
+		PutLE(packet.data() + 4, 11, 4);
+		PutLE(packet.data() + 16, flags, 4);
+		Check(send(client, packet.data(), packet.size(), MSG_NOSIGNAL) == ssize_t(packet.size()), "failed to send NFC capabilities");
+	}
+
+	uint32 ReceiveNfc(uint32 type, std::vector<uint8>& body)
+	{
+		auto until = std::chrono::steady_clock::now() + 3s;
+		while (std::chrono::steady_clock::now() < until)
+		{
+			pollfd incoming{client, POLLIN, 0};
+			if (poll(&incoming, 1, 50) != 1) continue;
+			std::array<uint8, 1200> packet{};
+			auto n = recv(client, packet.data(), packet.size(), MSG_TRUNC);
+			Check(n >= 16 && n <= ssize_t(packet.size()) && GetLE(packet.data()) == 0x3147554d, "invalid client packet");
+			if (GetLE(packet.data() + 4) == 3) continue; // Active heartbeat
+			Check(GetLE(packet.data() + 4) == type && GetLE(packet.data() + 12) == 0, "incorrect NFC command");
+			Check(GetLE(packet.data() + 8) != 0, "missing NFC request ID");
+			body.assign(packet.begin() + 16, packet.begin() + n);
+			return GetLE(packet.data() + 8);
+		}
+		throw std::runtime_error("timed out waiting for NFC command");
+	}
+
+	void ReplyNfc(uint32 id, uint32 outcome, uint32 generation, std::span<const uint8> pages = {})
+	{
+		std::vector<uint8> packet(24 + pages.size());
+		PutLE(packet.data(), 0x3147554d, 4);
+		PutLE(packet.data() + 4, 15, 4);
+		PutLE(packet.data() + 8, id, 4);
+		PutLE(packet.data() + 16, outcome, 4);
+		PutLE(packet.data() + 20, generation, 4);
+		std::copy(pages.begin(), pages.end(), packet.begin() + 24);
+		Check(send(client, packet.data(), packet.size(), MSG_NOSIGNAL) == ssize_t(packet.size()), "failed to send NFC result");
+	}
+
 private:
 	void Accept()
 	{
@@ -138,12 +183,84 @@ private:
 		Check(poll(&incoming, 1, 3000) == 1 &&
 			recv(client, active.data(), active.size(), MSG_TRUNC) == ssize_t(active.size()), "missing Active record");
 		Check(std::memcmp(active.data(), "MUG1", 4) == 0 && active[4] == 3 &&
-			std::memcmp(active.data() + 8, "IMU1", 4) == 0, "client did not advertise calibrated input");
+			std::memcmp(active.data() + 8, "IMU1NFC1", 8) == 0, "missing motion or NFC negotiation");
 	}
 
 	std::string directory, path;
 	int listener = -1, client = -1;
 };
+
+void CheckNfc(LocalServer& server)
+{
+	using namespace BaristaAppHook;
+	SetGameActive(true);
+	const auto session = CaptureSession();
+	Check(session.first && !CanScanLinuxAmiibo(), "NFC available before capability negotiation");
+	server.AdvertiseNfc(3);
+	WaitFor(CanScanLinuxAmiibo, "NFC capabilities were not accepted");
+	std::vector<uint8> tag(540);
+	for (size_t i = 0; i < tag.size(); ++i) tag[i] = static_cast<uint8>(i);
+	std::vector<uint8> desired = tag;
+	desired[160] ^= 0xaa;
+	std::vector<uint8> body;
+	auto scan = std::async(std::launch::async, ScanAmiibo, std::stop_token{}, session);
+	auto id = server.ReceiveNfc(12, body);
+	Check(body.size() == 4 && GetLE(body.data()) == 15000, "wrong scan timeout");
+	server.ReplyNfc(id + 1, 0, 17, desired);
+	server.ReplyNfc(id, 0, UINT32_MAX, tag);
+	const auto found = scan.get();
+	Check(found.error.empty() && found.canWrite && !found.serviceSession.empty() && found.generation == UINT32_MAX && found.pages == tag,
+		"incorrect or stale NFC scan result");
+
+	auto write = [&] { return std::async(std::launch::async, [&] {
+		return WriteAmiibo({}, session, found.serviceSession, found.generation, tag, desired);
+	}); };
+	auto save = write();
+	auto saveId = server.ReceiveNfc(13, body);
+	Check(saveId != id && body.size() == 1084 && GetLE(body.data()) == UINT32_MAX &&
+		std::equal(tag.begin(), tag.end(), body.begin() + 4) && std::equal(desired.begin(), desired.end(), body.begin() + 544),
+		"write did not bind the expected generation and original image");
+	server.ReplyNfc(saveId, 1, 0, tag);
+	Check(!save.get().error.empty(), "wrong read-back bytes accepted");
+	save = write();
+	saveId = server.ReceiveNfc(13, body);
+	server.ReplyNfc(saveId, 1, 1, desired);
+	Check(!save.get().error.empty(), "wrong write generation accepted");
+	save = write();
+	saveId = server.ReceiveNfc(13, body);
+	server.ReplyNfc(saveId, 1, 0, desired);
+	auto saved = save.get();
+	Check(saved.error.empty() && saved.generation == 0, "verified write with generation rollover failed");
+
+	// A held figure remains available after the original emulated tap would expire.
+	auto probe = std::async(std::launch::async, CheckAmiiboPresence, std::stop_token{}, session, found.serviceSession);
+	id = server.ReceiveNfc(12, body);
+	Check(body.size() == 4 && GetLE(body.data()) == 1000, "presence check used the full discovery window");
+	server.ReplyNfc(id, 0, 1, desired);
+	auto present = probe.get();
+	Check(present.pages == desired && present.generation == 1 && present.serviceSession == found.serviceSession,
+		"presence check lost the mounted figure or its updated generation");
+
+	std::stop_source stop;
+	scan = std::async(std::launch::async, ScanAmiibo, stop.get_token(), session);
+	id = server.ReceiveNfc(12, body);
+	auto busy = ScanAmiibo({}, session);
+	Check(!busy.error.empty() && busy.retryAfter.count() > 0, "second operation admitted during in-flight scan");
+	stop.request_stop();
+	Check(!scan.get().error.empty(), "cancelled request succeeded");
+	Check(server.ReceiveNfc(14, body) == id && body.empty(), "missing same-request cancellation");
+	scan = std::async(std::launch::async, ScanAmiibo, std::stop_token{}, session);
+	id = server.ReceiveNfc(12, body);
+	server.ReplyNfc(id, 2, 13);
+	auto noTag = scan.get();
+	Check(noTag.noTag && !noTag.error.empty() && noTag.retryAfter.count() > 0 && noTag.pages.empty(), "timeout returned stale tag data");
+	save = write();
+	server.ReceiveNfc(13, body);
+	server.Reconnect();
+	Check(!save.get().error.empty() && !CanScanLinuxAmiibo(), "reconnect retained an in-flight write or reader capability");
+	Check(!WriteAmiibo({}, CaptureSession(), found.serviceSession, found.generation, tag, desired).error.empty(),
+		"old scan authorized a new socket connection to write");
+}
 
 Axes Orientation()
 {
@@ -206,7 +323,8 @@ int main() try
 	CheckMotion({}, {});
 	server.Send(MakeReport(3), false);
 	CheckMotion({0.f, -1.f, 0.f}, {.25f, -.125f, -.5f});
-	std::cout << "AppHook motion negotiation, legacy input, VPAD motion, sequence wrap, expiry and reconnect passed\n";
+	CheckNfc(server);
+	std::cout << "AppHook motion, NFC negotiation, read, write verification, cancellation and reconnect passed\n";
 }
 catch (const std::exception& e)
 {

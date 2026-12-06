@@ -11,11 +11,8 @@
 
 #include "GX2_Command.h"
 
-void gx2Export_GX2InitColorBufferRegs(PPCInterpreter_t* hCPU)
+void gx2InitColorBufferRegs(GX2ColorBuffer* colorBuffer)
 {
-	cemuLog_log(LogType::GX2, "GX2InitColorBufferRegs(0x{:08x})", hCPU->gpr[3]);
-	ppcDefineParamStructPtr(colorBuffer, GX2ColorBuffer, 0);
-
 	LatteAddrLib::AddrSurfaceInfo_OUT surfaceInfo;
 	LatteAddrLib::GX2CalculateSurfaceInfo(colorBuffer->surface.format, colorBuffer->surface.width, colorBuffer->surface.height, colorBuffer->surface.depth, colorBuffer->surface.dim, colorBuffer->surface.tileMode, colorBuffer->surface.aa, colorBuffer->viewMip, &surfaceInfo);
 
@@ -109,6 +106,13 @@ void gx2Export_GX2InitColorBufferRegs(PPCInterpreter_t* hCPU)
 
 	// todo - aa stuff
 
+}
+
+void gx2Export_GX2InitColorBufferRegs(PPCInterpreter_t* hCPU)
+{
+	cemuLog_log(LogType::GX2, "GX2InitColorBufferRegs(0x{:08x})", hCPU->gpr[3]);
+	ppcDefineParamStructPtr(colorBuffer, GX2ColorBuffer, 0);
+	gx2InitColorBufferRegs(colorBuffer);
 	osLib_returnFromFunction(hCPU, 0);
 }
 
@@ -255,39 +259,6 @@ void gx2Export_GX2SetDepthBuffer(PPCInterpreter_t* hCPU)
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_SET_CONTEXT_REG, 2));
 	gx2WriteGather_submitU32AsBE(mmDB_DEPTH_VIEW - 0xA000);
 	gx2WriteGather_submitU32AsBE(db_view);
-
-	osLib_returnFromFunction(hCPU, 0);
-}
-
-void gx2Export_GX2SetDRCBuffer(PPCInterpreter_t* hCPU)
-{
-	Latte::E_GX2SURFFMT format = (Latte::E_GX2SURFFMT)hCPU->gpr[6];
-	LatteGPUState.drcBufferUsesSRGB = HAS_FLAG(format, Latte::E_GX2SURFFMT::FMT_BIT_SRGB);
-	osLib_returnFromFunction(hCPU, 0);
-}
-
-void gx2Export_GX2MarkScanBufferCopied(PPCInterpreter_t* hCPU)
-{
-	uint32 scanTarget = hCPU->gpr[3];
-	if( scanTarget == GX2_SCAN_TARGET_TV )
-	{
-		GX2::GX2ReserveCmdSpace(10);
-
-		uint32 physAddr = (MEMORY_TILINGAPERTURE_AREA_ADDR+0x200000);
-
-		gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER, 9));
-		gx2WriteGather_submitU32AsBE(physAddr);
-		gx2WriteGather_submitU32AsBE(1920);
-		gx2WriteGather_submitU32AsBE(1080);
-
-		gx2WriteGather_submitU32AsBE(1920); // pitch
-		gx2WriteGather_submitU32AsBE(4); // tileMode
-		gx2WriteGather_submitU32AsBE(0); // swizzle
-
-		gx2WriteGather_submitU32AsBE(0);
-		gx2WriteGather_submitU32AsBE((uint32)Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM);
-		gx2WriteGather_submitU32AsBE(scanTarget);
-	}
 
 	osLib_returnFromFunction(hCPU, 0);
 }

@@ -220,7 +220,7 @@ void amiiboDecrypt()
 	nfp_data.hasInvalidHMAC = !isValidTagHMAC || !isValidDataHMAC;
 }
 
-void amiiboEncrypt(AmiiboRawNFCData* nfcOutput)
+static void amiiboEncrypt(AmiiboInternal internalCopy, const AmiiboRawNFCData& original, AmiiboRawNFCData* nfcOutput)
 {
 	amiiboInternalKeys_t kData{};
 	amiiboInternalKeys_t kTag{};
@@ -228,10 +228,6 @@ void amiiboEncrypt(AmiiboRawNFCData* nfcOutput)
 
 	amiiboDerivedKeys_t derivedKeysData{};
 	amiiboDerivedKeys_t derivedKeysTag{};
-
-	// copy internal Amiibo data
-	AmiiboInternal internalCopy;
-	memcpy(&internalCopy, &nfp_data.amiiboInternal, sizeof(AmiiboInternal));
 
 	// gen key
 	amiiboCrypto_genKey(&kData, &internalCopy, &derivedKeysData);
@@ -261,7 +257,7 @@ void amiiboEncrypt(AmiiboRawNFCData* nfcOutput)
 	amiiboCrypto_internalToNfcFormat(&internalCopy, nfcOutput);
 
 	// restore NFC values that aren't part of the internal representation
-	memcpy(nfcOutput->dynamicLock, nfp_data.amiiboNFCData.dynamicLock, 4);
-	memcpy(nfcOutput->cfg0, nfp_data.amiiboNFCData.cfg0, 4);
-	memcpy(nfcOutput->cfg1, nfp_data.amiiboNFCData.cfg1, 4);
+	memcpy(nfcOutput->dynamicLock, original.dynamicLock, 4);
+	memcpy(nfcOutput->cfg0, original.cfg0, 4);
+	memcpy(nfcOutput->cfg1, original.cfg1, 4);
 }

@@ -46,6 +46,31 @@ struct
 
 uint64 lastSwapTime = 0;
 
+namespace
+{
+struct DrcScanBuffers
+{
+	GX2ColorBuffer color{};
+	uint32 base = 0;
+	uint32 stride = 0;
+	uint32 count = 0;
+	uint32 index = 0;
+	bool copied = false;
+};
+DrcScanBuffers s_drcScanBuffers;
+std::mutex s_scanMutex;
+
+void TraceDirectScanTarget(const char* operation, std::atomic_uint32_t& seen, uint32 target)
+{
+	static const bool enabled = [] {
+		const auto value = std::getenv("CEMU_BARISTA_CAPTURE_TIMING");
+		return value && std::strcmp(value, "1") == 0;
+	}();
+	if (enabled && target < 32 && !(seen.fetch_or(1u << target, std::memory_order_relaxed) & (1u << target)))
+		cemuLog_log(LogType::Force, "GX2 {} scan target {}", operation, target);
+}
+}
+
 void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 {
 	cemuLog_log(LogType::GX2, "GX2SwapScanBuffers()");
@@ -79,6 +104,17 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_TRIGGER_SCANBUFFER_SWAP, 1));
 	gx2WriteGather_submitU32AsBE(0); // reserved
 
+	{
+		std::lock_guard lock(s_scanMutex);
+		if (s_drcScanBuffers.copied)
+		{
+			auto& buffers = s_drcScanBuffers;
+			buffers.index = (buffers.index + 1) % buffers.count;
+			buffers.color.surface.imagePtr = buffers.base + buffers.index * buffers.stride;
+			buffers.copied = false;
+		}
+	}
+
 	// wait for flip if the CPU is too far ahead
 	// doing it after swap request is how the actual console does it, but that still causes issues in Pokken
 	while ((sint32)(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) - _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE)) > 5)
@@ -89,15 +125,9 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	osLib_returnFromFunction(hCPU, 0);
 }
 
-void gx2Export_GX2CopyColorBufferToScanBuffer(PPCInterpreter_t* hCPU)
+static void SubmitScanBuffer(const GX2ColorBuffer* colorBuffer, uint32 scanTarget)
 {
-	cemuLog_log(LogType::GX2, "GX2CopyColorBufferToScanBuffer(0x{:08x},{})", hCPU->gpr[3], hCPU->gpr[4]);
 	GX2::GX2ReserveCmdSpace(10);
-
-	// todo: proper implementation
-
-	GX2ColorBuffer* colorBuffer = (GX2ColorBuffer*)memory_getPointerFromVirtualOffset(hCPU->gpr[3]);
-
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER, 9));
 	gx2WriteGather_submitU32AsBE(memory_virtualToPhysical(colorBuffer->surface.imagePtr));
 	gx2WriteGather_submitU32AsBE((uint32)colorBuffer->surface.width);
@@ -107,8 +137,14 @@ void gx2Export_GX2CopyColorBufferToScanBuffer(PPCInterpreter_t* hCPU)
 	gx2WriteGather_submitU32AsBE((uint32)colorBuffer->surface.swizzle);
 	gx2WriteGather_submitU32AsBE((uint32)colorBuffer->viewFirstSlice);
 	gx2WriteGather_submitU32AsBE((uint32)colorBuffer->surface.format.value());
-	gx2WriteGather_submitU32AsBE(hCPU->gpr[4]);
+	gx2WriteGather_submitU32AsBE(scanTarget);
+}
 
+void gx2Export_GX2CopyColorBufferToScanBuffer(PPCInterpreter_t* hCPU)
+{
+	cemuLog_log(LogType::GX2, "GX2CopyColorBufferToScanBuffer(0x{:08x},{})", hCPU->gpr[3], hCPU->gpr[4]);
+	ppcDefineParamStructPtr(colorBuffer, GX2ColorBuffer, 0);
+	SubmitScanBuffer(colorBuffer, hCPU->gpr[4]);
 	osLib_returnFromFunction(hCPU, 0);
 }
 
@@ -125,6 +161,18 @@ void gx2Export_GX2GetCurrentScanBuffer(PPCInterpreter_t* hCPU)
 	// todo: proper implementation
 	uint32 scanTarget = hCPU->gpr[3];
 	GX2ColorBuffer* colorBufferBE = (GX2ColorBuffer*)memory_getPointerFromVirtualOffset(hCPU->gpr[4]);
+	static std::atomic_uint32_t seen{};
+	TraceDirectScanTarget("get current", seen, scanTarget);
+	if (scanTarget == GX2_SCAN_TARGET_DRC_FIRST)
+	{
+		std::lock_guard lock(s_scanMutex);
+		if (s_drcScanBuffers.count)
+		{
+			*colorBufferBE = s_drcScanBuffers.color;
+			osLib_returnFromFunction(hCPU, 0);
+			return;
+		}
+	}
 	memset(colorBufferBE, 0x00, sizeof(GX2ColorBuffer));
 	colorBufferBE->surface.width = 100;
 	colorBufferBE->surface.height = 100;
@@ -174,6 +222,81 @@ void _GX2InitScanBuffer(GX2ColorBuffer* colorBuffer, sint32 width, sint32 height
 	colorBuffer->surface.aa = 0;
 	GX2::GX2CalcSurfaceSizeAndAlignment(&colorBuffer->surface);
 	colorBuffer->surface.resFlag = GX2_RESFLAG_USAGE_TEXTURE | GX2_RESFLAG_USAGE_COLOR_BUFFER | GX2_RESFLAG_USAGE_SCAN_BUFFER;
+}
+
+void gx2Export_GX2SetDRCBuffer(PPCInterpreter_t* hCPU)
+{
+	const uint32 base = hCPU->gpr[3];
+	const uint32 size = hCPU->gpr[4];
+	const uint32 mode = hCPU->gpr[5];
+	const auto format = static_cast<Latte::E_GX2SURFFMT>(hCPU->gpr[6]);
+	const uint32 requestedCount = hCPU->gpr[7];
+	LatteGPUState.drcBufferUsesSRGB = HAS_FLAG(format, Latte::E_GX2SURFFMT::FMT_BIT_SRGB);
+
+	DrcScanBuffers buffers;
+	if (base && size && mode && requestedCount)
+	{
+		_GX2InitScanBuffer(&buffers.color, 854, 480, format);
+		auto& surface = buffers.color.surface;
+		const uint32 imageSize = surface.imageSize;
+		const uint32 alignment = surface.alignment;
+		if (imageSize && alignment && size >= imageSize)
+		{
+			buffers.stride = (imageSize + alignment - 1) & ~(alignment - 1);
+			buffers.count = std::min(requestedCount, 1 + (size - imageSize) / buffers.stride);
+			buffers.base = base;
+			surface.imagePtr = base;
+			gx2InitColorBufferRegs(&buffers.color);
+		}
+	}
+	{
+		std::lock_guard lock(s_scanMutex);
+		s_drcScanBuffers = buffers;
+	}
+	osLib_returnFromFunction(hCPU, 0);
+}
+
+void gx2Export_GX2MarkScanBufferCopied(PPCInterpreter_t* hCPU)
+{
+	uint32 scanTarget = hCPU->gpr[3];
+	static std::atomic_uint32_t seen{};
+	TraceDirectScanTarget("mark copied", seen, scanTarget);
+	if (scanTarget == GX2_SCAN_TARGET_DRC_FIRST)
+	{
+		GX2ColorBuffer color;
+		{
+			std::lock_guard lock(s_scanMutex);
+			if (!s_drcScanBuffers.count)
+			{
+				osLib_returnFromFunction(hCPU, 0);
+				return;
+			}
+			color = s_drcScanBuffers.color;
+			s_drcScanBuffers.copied = true;
+		}
+		SubmitScanBuffer(&color, scanTarget);
+	}
+	else if (scanTarget == GX2_SCAN_TARGET_TV)
+	{
+		GX2::GX2ReserveCmdSpace(10);
+
+		uint32 physAddr = (MEMORY_TILINGAPERTURE_AREA_ADDR+0x200000);
+
+		gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER, 9));
+		gx2WriteGather_submitU32AsBE(physAddr);
+		gx2WriteGather_submitU32AsBE(1920);
+		gx2WriteGather_submitU32AsBE(1080);
+
+		gx2WriteGather_submitU32AsBE(1920); // pitch
+		gx2WriteGather_submitU32AsBE(4); // tileMode
+		gx2WriteGather_submitU32AsBE(0); // swizzle
+
+		gx2WriteGather_submitU32AsBE(0);
+		gx2WriteGather_submitU32AsBE((uint32)Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM);
+		gx2WriteGather_submitU32AsBE(scanTarget);
+	}
+
+	osLib_returnFromFunction(hCPU, 0);
 }
 
 void gx2Export_GX2CalcTVSize(PPCInterpreter_t* hCPU)
@@ -320,6 +443,7 @@ namespace GX2
 
 		void RPLMapped() override
 		{
+			s_drcScanBuffers = {};
 			osLib_addFunction("gx2", "GX2GetContextStateDisplayList", gx2Export_GX2GetContextStateDisplayList);
 
 			// swap, vsync & timing

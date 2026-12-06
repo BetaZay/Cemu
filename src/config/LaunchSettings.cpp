@@ -61,6 +61,9 @@ bool LaunchSettings::HandleCommandline(const std::vector<std::wstring>& args)
 #if !BOOST_OS_WINDOWS
 		("verbose", "Log to stdout")
 #endif
+#if BOOST_OS_LINUX
+		("barista-interface", po::value<std::string>()->value_name("ifname"), "Start a Barista GamePad session on this wireless interface")
+#endif
 
 		("game,g", po::wvalue<std::wstring>(), "Path of game to launch")
         ("title-id,t", po::value<std::string>(), "Title ID of the title to be launched (overridden by --game)")
@@ -129,6 +132,19 @@ bool LaunchSettings::HandleCommandline(const std::vector<std::wstring>& args)
 
 		if (vm.count("verbose"))
 			s_verbose = true;
+
+#if BOOST_OS_LINUX
+		if (vm.count("barista-interface"))
+		{
+			const auto& interfaceName = vm["barista-interface"].as<std::string>();
+			if (interfaceName.empty())
+			{
+				std::cerr << "--barista-interface requires a wireless interface name.\n";
+				return false;
+			}
+			s_barista_interface = interfaceName;
+		}
+#endif
 
 		if (vm.count("game"))
 		{

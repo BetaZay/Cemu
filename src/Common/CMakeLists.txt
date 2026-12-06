@@ -60,21 +60,24 @@ PRIVATE
 )
 endif()
 
-if(LINUX)
-	target_sources(CemuCommon PRIVATE
-		ExceptionHandler/ELFSymbolTable.cpp
-		ExceptionHandler/ELFSymbolTable.h
-	)
-endif()
-
 # CemuCommon always builts the precompiled header
 target_precompile_headers(CemuCommon PRIVATE precompiled.h)
 target_include_directories(CemuCommon PUBLIC "../")
 set(apphook_dir "${CMAKE_SOURCE_DIR}/dependencies/barista-apphook")
-if(LINUX OR WIN32)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(BARISTA_DBUS REQUIRED IMPORTED_TARGET dbus-1)
     target_include_directories(CemuCommon PRIVATE "${apphook_dir}")
-endif()
-if(LINUX)
+    target_sources(CemuCommon PRIVATE
+        ExceptionHandler/ELFSymbolTable.cpp
+        ExceptionHandler/ELFSymbolTable.h
+        "${apphook_dir}/api/app_hook_linux_nfc.cpp")
+    target_link_libraries(CemuCommon PRIVATE PkgConfig::BARISTA_DBUS)
+    add_executable(CemuBaristaLinuxNfcTests EXCLUDE_FROM_ALL
+        BaristaLinuxNfcTests.cpp "${apphook_dir}/api/app_hook_linux_nfc.cpp")
+    target_compile_features(CemuBaristaLinuxNfcTests PRIVATE cxx_std_20)
+    target_include_directories(CemuBaristaLinuxNfcTests PRIVATE "${apphook_dir}")
+    target_link_libraries(CemuBaristaLinuxNfcTests PRIVATE PkgConfig::BARISTA_DBUS Threads::Threads)
     add_executable(CemuBaristaAppHookMotionTests EXCLUDE_FROM_ALL BaristaAppHookMotionTests.cpp)
     target_link_libraries(CemuBaristaAppHookMotionTests PRIVATE CemuCommon glm::glm)
     cemu_use_precompiled_header(CemuBaristaAppHookMotionTests)

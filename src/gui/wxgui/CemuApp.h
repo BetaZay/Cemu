@@ -1,6 +1,9 @@
 #pragma once
 
 #include <wx/app.h>
+#if BOOST_OS_LINUX
+#include <thread>
+#endif
 
 class MainWindow;
 class wxTimer;
@@ -32,6 +35,9 @@ private:
 	static std::vector<const wxLanguageInfo*> GetAvailableTranslationLanguages(wxTranslations* translationsMgr);
 
 	MainWindow* m_mainFrame = nullptr;
+#if BOOST_OS_LINUX
+	std::jthread m_baristaSessionStart;
+#endif
 #if BOOST_OS_MACOS
 	void OnSDLEventPumpTimer(wxTimerEvent& event);
 	wxTimer* m_sdlEventPumpTimer = nullptr;

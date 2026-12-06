@@ -20,6 +20,11 @@
 #include "Cafe/HW/Latte/Renderer/Metal/MetalRenderer.h"
 #endif
 #include "Cafe/OS/libs/nfc/nfc.h"
+#include "Cafe/OS/libs/nn_nfp/nn_nfp.h"
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+#include "Cafe/OS/libs/nn_nfp/BaristaAmiibo.h"
+#include "Common/BaristaAppHook.h"
+#endif
 #include "Cafe/OS/libs/swkbd/swkbd.h"
 #include "wxgui/debugger/DebuggerWindow2.h"
 #include "util/helpers/helpers.h"
@@ -137,6 +142,7 @@ enum
 	MAINFRAME_MENU_ID_NFC_TOUCH_NFC_FILE = 21000,
 	MAINFRAME_MENU_ID_NFC_RECENT_0,
 	MAINFRAME_MENU_ID_NFC_RECENT_LAST = MAINFRAME_MENU_ID_NFC_RECENT_0 + 15,
+	MAINFRAME_MENU_ID_NFC_SCAN_BARISTA,
 	// debug
 	MAINFRAME_MENU_ID_DEBUG_RENDER_UPSIDE_DOWN = 21100,
 	MAINFRAME_MENU_ID_DEBUG_VIEW_LOGGING_WINDOW,
@@ -217,6 +223,7 @@ EVT_MENU(MAINFRAME_MENU_ID_TIMER_SPEED_025X, MainWindow::OnDebugSetting)
 EVT_MENU(MAINFRAME_MENU_ID_TIMER_SPEED_0125X, MainWindow::OnDebugSetting)
 // nfc menu
 EVT_MENU(MAINFRAME_MENU_ID_NFC_TOUCH_NFC_FILE, MainWindow::OnNFCMenu)
+EVT_MENU(MAINFRAME_MENU_ID_NFC_SCAN_BARISTA, MainWindow::OnNFCMenu)
 EVT_MENU_RANGE(MAINFRAME_MENU_ID_NFC_RECENT_0 + 0, MAINFRAME_MENU_ID_NFC_RECENT_LAST, MainWindow::OnNFCMenu)
 // debug -> logging menu
 EVT_MENU_RANGE(MAINFRAME_MENU_ID_DEBUG_LOGGING0 + 0, MAINFRAME_MENU_ID_DEBUG_LOGGING0 + 98, MainWindow::OnDebugLoggingToggleFlagGeneric)
@@ -751,6 +758,32 @@ void MainWindow::OnInstallUpdate(wxCommandEvent& event)
 
 void MainWindow::OnNFCMenu(wxCommandEvent& event)
 {
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	if (event.GetId() == MAINFRAME_MENU_ID_NFC_SCAN_BARISTA)
+	{
+		const uint64 detectionId = nnNfp_getAmiiboDetectionId();
+		if (!CafeSystem::IsTitleRunning() || !detectionId)
+		{
+			wxMessageBox(_("Open the game's amiibo scanning screen first."), _("Barista NFC"), wxOK | wxCENTRE, this);
+			return;
+		}
+		const auto session = BaristaAppHook::CaptureSession();
+		if (!session.first)
+		{
+			wxMessageBox(_("Connect the GamePad through the Barista bridge before scanning."), _("Barista NFC"), wxOK | wxCENTRE, this);
+			return;
+		}
+#if BOOST_OS_LINUX
+		if (!BaristaAppHook::CanScanLinuxAmiibo())
+		{
+			wxMessageBox(_("This Barista session does not offer NFC through AppHook. Start the session from Cemu or update Barista to scan here."), _("Barista NFC"), wxOK | wxCENTRE, this);
+			return;
+		}
+#endif
+		PhysicalAmiibo::RequestScan(detectionId);
+		return;
+	}
+#endif
 	if (event.GetId() == MAINFRAME_MENU_ID_NFC_TOUCH_NFC_FILE)
 	{
 		wxFileDialog
@@ -2298,6 +2331,9 @@ void MainWindow::RecreateMenu()
 	wxMenu* nfcMenu = new wxMenu();
 	m_nfcMenu = nfcMenu;
 	nfcMenu->Append(MAINFRAME_MENU_ID_NFC_TOUCH_NFC_FILE, _("&Scan NFC tag/amiibo from file"))->Enable(false);
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	nfcMenu->Append(MAINFRAME_MENU_ID_NFC_SCAN_BARISTA, _("Retry physical amiibo scan"))->Enable(m_game_launched);
+#endif
 	m_menuBar->Append(nfcMenu, _("&NFC"));
 	m_nfcMenuSeparator0 = nullptr;
 	// debug->logging submenu

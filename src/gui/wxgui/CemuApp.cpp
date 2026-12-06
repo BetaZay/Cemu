@@ -13,12 +13,17 @@
 #include "input/InputManager.h"
 #include "Common/BaristaAppHook.h"
 #include "BaristaIdleLogo.h"
+#if BOOST_OS_MACOS
 #include "input/api/SDL/SDLControllerProvider.h"
+#endif
 #include "wxgui/helpers/wxHelpers.h"
 #include "Cemu/ncrypto/ncrypto.h"
 #include "wxgui/input/HotkeySettings.h"
 #include "wxgui/debugger/DebuggerWindow2.h"
 #include <wx/language.h>
+#if BOOST_OS_LINUX
+#include <cstdio>
+#endif
 
 #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND
 #include "wxgui/helpers/wxWayland.h"
@@ -399,8 +404,35 @@ bool CemuApp::OnInit()
 						canvas[(dstY * width + dstX) * 3 + c] =
 							(logo.GetData()[pixel * 3 + c] * alpha + background * (255 - alpha) + 127) / 255;
 				}
-		const auto& cemuConfig = GetConfig();
-		BaristaAppHook::Initialize(std::move(canvas), width, height, cemuConfig.barista.socket_path.GetValue(), cemuConfig.barista.enabled.GetValue());
+		const auto& settings = GetConfig().barista;
+		auto socketPath = settings.socket_path.GetValue();
+		bool enabled = settings.enabled.GetValue();
+#if BOOST_OS_LINUX
+		const auto& interfaceName = LaunchSettings::GetBaristaInterface();
+		if (interfaceName)
+		{
+			socketPath = BaristaAppHook::GetDefaultSocketPath();
+			enabled = true;
+		}
+#endif
+		BaristaAppHook::Initialize(std::move(canvas), width, height, socketPath, enabled);
+#if BOOST_OS_LINUX
+		if (interfaceName)
+		{
+			m_baristaSessionStart = std::jthread([name = *interfaceName](std::stop_token stop) {
+				const auto error = BaristaAppHook::StartLinuxSession(name, stop);
+				if (stop.stop_requested())
+					return;
+				if (error.empty())
+					cemuLog_log(LogType::Force, "Barista GamePad session started on {}", name);
+				else
+				{
+					cemuLog_log(LogType::Force, "Could not start the Barista GamePad session on {}: {}", name, error);
+					std::fprintf(stderr, "Could not start the Barista GamePad session on %s: %s\n", name.c_str(), error.c_str());
+				}
+			});
+		}
+#endif
 	}
 
 #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND
@@ -429,6 +461,13 @@ bool CemuApp::OnInit()
 
 int CemuApp::OnExit()
 {
+#if BOOST_OS_LINUX
+	if (m_baristaSessionStart.joinable())
+	{
+		m_baristaSessionStart.request_stop();
+		m_baristaSessionStart.join();
+	}
+#endif
 	BaristaAppHook::Shutdown();
 #if BOOST_OS_MACOS
 	if (m_sdlEventPumpTimer)

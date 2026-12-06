@@ -56,6 +56,7 @@ void gx2Export_GX2SampleBottomGPUCycle(PPCInterpreter_t* hCPU);
 #define GX2_SCAN_TARGET_DRC_FIRST		4
 #define GX2_SCAN_TARGET_DRC_SECOND		8
 
+void gx2InitColorBufferRegs(GX2ColorBuffer* colorBuffer);
 void gx2Export_GX2InitColorBufferRegs(PPCInterpreter_t* hCPU);
 void gx2Export_GX2InitDepthBufferRegs(PPCInterpreter_t* hCPU);
 void gx2Export_GX2SetColorBuffer(PPCInterpreter_t* hCPU);

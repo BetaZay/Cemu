@@ -16,6 +16,9 @@
 #include <wx/filedlg.h>
 #include <wx/timer.h>
 #include <wx/hyperlink.h>
+#if BOOST_OS_LINUX
+#include <wx/choicdlg.h>
+#endif
 
 #include "Common/BaristaAppHook.h"
 
@@ -1110,6 +1113,16 @@ wxPanel* GeneralSettings2::AddBaristaPage(wxNotebook* notebook)
 			UpdateBaristaStatus();
 		});
 		box_sizer->Add(m_barista_enabled, 0, wxALL, 5);
+#if BOOST_OS_LINUX
+		m_barista_session_button = new wxButton(box, wxID_ANY, _("Start GamePad session…"));
+		m_barista_session_button->Bind(wxEVT_BUTTON, &GeneralSettings2::OnBaristaSession, this);
+		box_sizer->Add(m_barista_session_button, 0, wxLEFT | wxRIGHT | wxBOTTOM, 5);
+		const auto& interfaceName = LaunchSettings::GetBaristaInterface();
+		const wxString sessionHint = interfaceName
+			? formatWxString(_("--barista-interface {} enables the bridge and selects the default socket for this run."), wxString::FromUTF8(*interfaceName))
+			: _("You can start a paired GamePad session here. The session ends when Cemu exits.");
+		box_sizer->Add(new wxStaticText(box, wxID_ANY, sessionHint), 0, wxLEFT | wxRIGHT | wxBOTTOM, 5);
+#endif
 
 		main_sizer->Add(box_sizer, 0, wxEXPAND | wxALL, 5);
 	}
@@ -1439,19 +1452,16 @@ void GeneralSettings2::StoreConfig()
 	config.framebuffer_fetch = m_framebuffer_fetch->IsChecked();
 #endif
 
-	// barista
-	if (m_barista_enabled)
-		config.barista.enabled = m_barista_enabled->IsChecked();
-	if (m_barista_socket_path)
-		config.barista.socket_path = m_barista_socket_path->GetValue().utf8_string();
-
-	BaristaAppHook::Reconfigure(config.barista.socket_path.GetValue(), config.barista.enabled.GetValue());
+	StoreBaristaSettings();
 
 	GetConfigHandle().Save();
 }
 
 GeneralSettings2::~GeneralSettings2()
 {
+#if BOOST_OS_LINUX
+	m_barista_start_cancel.request_stop();
+#endif
 	if (m_barista_timer)
 	{
 		m_barista_timer->Stop();
@@ -1464,6 +1474,9 @@ GeneralSettings2::~GeneralSettings2()
 
 void GeneralSettings2::OnClose(wxCloseEvent& event)
 {
+#if BOOST_OS_LINUX
+	m_barista_start_cancel.request_stop();
+#endif
 	StoreConfig();
 	if (m_has_account_change)
 	{
@@ -2215,10 +2228,23 @@ void GeneralSettings2::ApplyConfig()
 #endif
 
 	// barista
-	if (m_barista_enabled)
+#if BOOST_OS_LINUX
+	if (LaunchSettings::GetBaristaInterface())
+	{
+		m_barista_enabled->SetValue(true);
+		m_barista_enabled->Disable();
+		m_barista_socket_path->ChangeValue(wxString::FromUTF8(BaristaAppHook::GetDefaultSocketPath()));
+		m_barista_socket_path->Disable();
+		m_barista_browse_button->Disable();
+		m_barista_default_button->Disable();
+	}
+	else
+#endif
+	{
 		m_barista_enabled->SetValue(config.barista.enabled.GetValue());
-	if (m_barista_socket_path)
-		m_barista_socket_path->SetValue(wxString::FromUTF8(config.barista.socket_path.GetValue()));
+		if (m_barista_socket_path)
+			m_barista_socket_path->SetValue(wxString::FromUTF8(config.barista.socket_path.GetValue()));
+	}
 	UpdateBaristaStatus();
 }
 
@@ -2660,6 +2686,14 @@ void GeneralSettings2::UpdateBaristaStatus()
 	const bool isEnabled = m_barista_enabled ? m_barista_enabled->IsChecked() : status.enabled;
 	const wxString currentPathText = m_barista_socket_path ? m_barista_socket_path->GetValue() : wxString();
 	const std::string effectivePath = currentPathText.empty() ? status.effectiveSocketPath : currentPathText.utf8_string();
+#if BOOST_OS_LINUX
+	const bool starting = m_barista_start.valid();
+	const bool owned = BaristaAppHook::HasLinuxSession();
+	if (starting && !isEnabled)
+		m_barista_start_cancel.request_stop();
+	m_barista_session_button->SetLabel(starting ? _("Cancel session start") : owned ? _("Stop GamePad session") : _("Start GamePad session…"));
+	m_barista_session_button->Enable(starting ? !m_barista_start_cancel.stop_requested() : (isEnabled || owned));
+#endif
 
 	if (!isEnabled)
 	{
@@ -2777,13 +2811,22 @@ void GeneralSettings2::OnBaristaSocketDefault(wxCommandEvent& event)
 	UpdateBaristaStatus();
 }
 
-void GeneralSettings2::OnBaristaReconnect(wxCommandEvent& event)
+void GeneralSettings2::StoreBaristaSettings()
 {
+#if BOOST_OS_LINUX
+	if (LaunchSettings::GetBaristaInterface())
+		return;
+#endif
 	auto& config = GetConfig();
 	config.barista.enabled = m_barista_enabled->IsChecked();
-	if (m_barista_socket_path) config.barista.socket_path = m_barista_socket_path->GetValue().utf8_string();
-
+	if (m_barista_socket_path)
+		config.barista.socket_path = m_barista_socket_path->GetValue().utf8_string();
 	BaristaAppHook::Reconfigure(config.barista.socket_path.GetValue(), config.barista.enabled.GetValue());
+}
+
+void GeneralSettings2::OnBaristaReconnect(wxCommandEvent& event)
+{
+	StoreBaristaSettings();
 	BaristaAppHook::Reconnect();
 	UpdateBaristaStatus();
 }
@@ -2793,7 +2836,67 @@ void GeneralSettings2::OnBaristaRefresh(wxCommandEvent& event)
 	UpdateBaristaStatus();
 }
 
+#if BOOST_OS_LINUX
+void GeneralSettings2::OnBaristaSession(wxCommandEvent&)
+{
+	if (m_barista_start.valid())
+	{
+		m_barista_start_cancel.request_stop();
+		UpdateBaristaStatus();
+		return;
+	}
+	if (BaristaAppHook::HasLinuxSession())
+	{
+		BaristaAppHook::ReleaseLinuxSession();
+		UpdateBaristaStatus();
+		return;
+	}
+	if (!m_barista_enabled->IsChecked())
+		return;
+
+	const auto socketPath = m_barista_socket_path->GetValue().utf8_string();
+	BaristaAppHook::Reconfigure(socketPath, true);
+	if (BaristaAppHook::GetEffectiveSocketPath() != BaristaAppHook::GetDefaultSocketPath())
+	{
+		wxMessageBox(_("Select the default Barista socket to start a GamePad session from Cemu."), _("Barista"), wxOK | wxICON_INFORMATION, this);
+		return;
+	}
+
+	wxArrayString adapters;
+	std::error_code ec;
+	for (fs::directory_iterator it("/sys/class/net", ec), end; it != end && !ec; it.increment(ec))
+	{
+		std::error_code adapterError;
+		if (fs::exists(it->path() / "phy80211", adapterError))
+			adapters.Add(wxHelper::FromPath(it->path().filename()));
+	}
+	if (adapters.empty())
+	{
+		wxMessageBox(_("No wireless adapter was found. Connect the Wi-Fi adapter you use for Barista and try again."), _("Barista"), wxOK | wxICON_INFORMATION, this);
+		return;
+	}
+	adapters.Sort();
+	wxSingleChoiceDialog dialog(this, _("Choose the Wi-Fi adapter Barista should use for the GamePad. Starting the session gives Barista control of this adapter."), _("Start GamePad session"), adapters);
+	if (adapters.size() == 1)
+		dialog.SetSelection(0);
+	if (dialog.ShowModal() != wxID_OK)
+		return;
+
+	m_barista_start_cancel = std::stop_source{};
+	m_barista_start = std::async(std::launch::async, BaristaAppHook::StartLinuxSession, dialog.GetStringSelection().utf8_string(), m_barista_start_cancel.get_token());
+	UpdateBaristaStatus();
+}
+#endif
+
 void GeneralSettings2::OnBaristaTimer(wxTimerEvent& event)
 {
+#if BOOST_OS_LINUX
+	if (m_barista_start.valid() && future_is_ready(m_barista_start))
+	{
+		const auto error = m_barista_start.get();
+		if (!error.empty() && !m_barista_start_cancel.stop_requested())
+			wxMessageBox(wxString::FromUTF8(error), _("Barista"), wxOK | wxICON_ERROR, this);
+	}
+#endif
 	UpdateBaristaStatus();
 }
