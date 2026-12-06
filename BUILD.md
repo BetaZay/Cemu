@@ -45,8 +45,7 @@ Any other IDE should also work as long as it has CMake and MSVC support. CLion a
 ### Physical GamePad on Windows
 
 Cemu builds the bundled Windows AppHook client from `dependencies/barista-apphook`
-with its own MSVC runtime. To develop against a separate Barista checkout, set
-the CMake cache variable `BARISTA_APPHOOK_PROJECT_DIR` to that checkout.
+with its own MSVC runtime.
 
 Start a GamePad session in the installed Barista app. In Cemu, open **Options →
 General settings → Barista** and select **Enable Barista GamePad bridge**. This
@@ -56,7 +55,9 @@ discovers the endpoint automatically.
 For a fresh Cemu profile, open **Options → Input settings**. Set Controller 1's
 emulated controller to **Wii U GamePad**, then add **Wii U GamePad 1** from the
 **WiiUGamePad** API. Cemu shows its logo on the physical pad while idle and
-sends the title's GamePad screen when it runs.
+sends the title's GamePad screen when it runs. **Settings → Use motion** is on
+by default for this input device. Games receive its gyroscope and accelerometer
+through the emulated Wii U GamePad.
 
 For a local Vulkan timing run, set `CEMU_BARISTA_CAPTURE_TIMING=1` before
 launch. The portable profile's `log.txt` reports capture times and gaps between
@@ -105,14 +106,22 @@ cmake --build build
 
 #### Physical GamePad through drcd (Linux)
 
-This prototype branch's physical GamePad integration uses the sibling `Barista` daemon.
-Cemu links only its local IPC client library; it no longer builds hostapd/DHCP
-helpers or performs pairing/network setup. Override `BARISTA_APPHOOK_PROJECT_DIR` if
-the Barista project is located elsewhere. See Barista's `README.md` and
-`COMPILING.md` for setup and packaging details. Run Cemu unprivileged. The client
+Start a GamePad session in Barista when using the physical Wii U GamePad.
+Cemu builds its Linux AppHook connector from this repository and runs as the
+desktop user. Select **WiiUGamePad** in Input settings and enable **Use motion**
+for the physical pad. The client
 automatically uses Barista's default per-user endpoint,
 `/run/barista/media-<uid>.sock`; `BARISTA_MUG_SOCKET` remains an optional override
 for development.
+
+The Linux motion test runs a local AppHook peer and checks the values returned
+by Cemu's Wii U motion handler, including sequence rollover and reconnect.
+From the Cemu checkout, run:
+
+```sh
+cmake --build build --target CemuBaristaAppHookMotionTests
+./build/src/Common/CemuBaristaAppHookMotionTests
+```
 
 For a physical GamePad color-transition diagnostic, close any running Cemu and
 start it from the workspace root with:

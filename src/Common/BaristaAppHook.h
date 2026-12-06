@@ -5,6 +5,8 @@
 #include <vector>
 #include <utility>
 
+class MotionSample;
+
 namespace BaristaAppHook
 {
 struct Status
@@ -32,6 +34,7 @@ std::pair<uint64, uint64> CaptureSession();
 void SubmitFrame(std::vector<uint8> rgb, unsigned width, unsigned height);
 void SubmitAudio(std::span<const sint16> samples, unsigned channels);
 bool ReadInput(std::array<uint8, 128>& report);
+MotionSample ReadMotion();
 // Reads one GamePad touchscreen contact in normalized screen coordinates.
 bool ReadTouch(float& x, float& y);
 

@@ -1,8 +1,10 @@
 #include "input/api/WiiUGamePad/WiiUGamePadController.h"
+#include "Common/BaristaAppHook.h"
 
 WiiUGamePadController::WiiUGamePadController(size_t index)
 	: base_type(fmt::format("{}", index), fmt::format("Wii U GamePad {}", index + 1)), m_index(index)
 {
+	set_use_motion(true);
 }
 
 bool WiiUGamePadController::connect()
@@ -13,6 +15,11 @@ bool WiiUGamePadController::connect()
 bool WiiUGamePadController::is_connected()
 {
 	return m_provider->is_connected(m_index);
+}
+
+MotionSample WiiUGamePadController::get_motion_sample()
+{
+	return m_index == 0 ? BaristaAppHook::ReadMotion() : MotionSample{};
 }
 
 std::string WiiUGamePadController::get_button_name(uint64 button) const

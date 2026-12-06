@@ -1,4 +1,5 @@
 #include "Common/BaristaAppHook.h"
+#include "input/motion/MotionSample.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include <algorithm>
 #include <array>
@@ -11,6 +12,8 @@
 #include <thread>
 
 #if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+#include "Common/BaristaMotion.h"
+#include "api/app_hook_wire.h"
 namespace { std::atomic<uint64> nextCaptureClientId{}; }
 #endif
 
@@ -122,6 +125,7 @@ public:
 		if (worker.joinable()) worker.join();
 	}
 	bool connected() const { return linked; }
+	MotionSample motion() const { return linked ? motionTracker.Read(connectionRevision()) : MotionSample{}; }
 	void active(bool a)
 	{
 		std::lock_guard l(m);
@@ -163,7 +167,7 @@ public:
 	sint64 get_last_input_ms() const
 	{
 		std::lock_guard l(m);
-		if (input_reports_received == 0) return -1;
+		if (input_time == Clock::time_point{}) return -1;
 		return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - input_time).count();
 	}
 	std::string get_rejection_reason() const
@@ -233,7 +237,7 @@ private:
 			if (Clock::now() >= beat)
 			{
 				std::array<uint8, 1> q{uint8(a)};
-				if (!sendp(fd, Active, 0, 0, q)) break;
+				if (!sendp(fd, Active, barista::api::mug::MotionCapability, 0, q)) break;
 				beat = Clock::now() + std::chrono::milliseconds(100);
 			}
 			if (!l.b.empty() && !sendf(fd, Idle, ++id, i420(l))) break;
@@ -254,7 +258,7 @@ private:
 			{
 				std::array<uint8, 16 + chunk> b;
 				auto n = recv(fd, b.data(), b.size(), MSG_DONTWAIT | MSG_TRUNC);
-				if (n >= 16 && get(b.data()) == 0x3147554d)
+				if (n >= 16 && n <= static_cast<ssize_t>(b.size()) && get(b.data()) == 0x3147554d)
 				{
 					const auto type = get(b.data() + 4);
 					if (type == Reject)
@@ -265,11 +269,15 @@ private:
 						cemuLog_log(LogType::Force, "Barista AppHook connection rejected: {}", reason);
 						break;
 					}
-					if (type == Input && n == 144)
+					if (type == Input)
 					{
+						barista::GamePadMotion sample;
+						const auto payload = std::span(b).subspan(16, static_cast<size_t>(n) - 16);
+						if (get(b.data() + 12) || !barista::api::mug::DecodeInput(payload, sample)) break;
 						std::lock_guard z(m);
 						std::copy_n(b.data() + 16, 128, in.begin());
 						input_time = Clock::now();
+						motionTracker.Update(sample, input_time, connectionRevision());
 						input_reports_received++;
 					}
 				}
@@ -279,7 +287,11 @@ private:
 				}
 			}
 		}
-		linked = false;
+		{
+			std::lock_guard lock(m);
+			linked = false;
+			input_time = {};
+		}
 		close(fd);
 	}
 	void run()
@@ -341,6 +353,7 @@ private:
 	std::deque<sint16> audio;
 	std::array<uint8, 128> in{};
 	Clock::time_point input_time{};
+	BaristaAppHook::MotionTracker motionTracker;
 	bool on = false;
 	uint64 logo_rev = 0;
 };
@@ -358,6 +371,7 @@ public:
 	bool start(const std::string& path, std::string& error) { return hook.start(path, error); }
 	void stop() { hook.stop(); }
 	bool connected() const { return hook.connected(); }
+	MotionSample motion() const { return connected() ? motionTracker.Read(connectionRevision()) : MotionSample{}; }
 	void active(bool active) { hook.set_active(active); }
 	void rgb(std::vector<uint8> data, unsigned w, unsigned h, bool idle = false)
 	{
@@ -367,7 +381,10 @@ public:
 	bool input(std::array<uint8, 128>& report) const { return hook.read_input(report); }
 	std::string get_rejection_reason() const { return hook.rejection_reason(); }
 private:
-	barista::api::AppHook hook{false};
+	BaristaAppHook::MotionTracker motionTracker;
+	barista::api::AppHook hook{false, [this](const barista::GamePadMotion& sample, Clock::time_point received, uint64 revision) {
+		motionTracker.Update(sample, received, revision);
+	}};
 };
 }
 #endif
@@ -726,6 +743,15 @@ bool ReadInput(std::array<uint8, 128>& r)
 	if (auto b = bridge.load()) return b->input(r);
 #endif
 	return false;
+}
+
+MotionSample ReadMotion()
+{
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	if (s_enabled.load())
+		if (auto b = bridge.load()) return b->motion();
+#endif
+	return {};
 }
 
 bool ReadTouch(float& x, float& y)

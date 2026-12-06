@@ -112,7 +112,7 @@ public:
 	float get_axis_value(uint64 button) const;
 	virtual bool has_axis() const { return true; }
 
-	bool use_motion() { return has_motion() && m_settings.motion; }
+	bool use_motion() { return m_settings.motion && has_motion() && is_connected(); }
 	virtual bool has_motion() { return false; }
 	virtual MotionSample get_motion_sample() { return {}; }
 
