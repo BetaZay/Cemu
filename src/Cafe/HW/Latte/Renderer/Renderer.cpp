@@ -21,7 +21,7 @@ void DrcdOverlay::PublishKeyboard(bool mainWindow)
 	// swkbd input callbacks twice or depending on fresh guest DRC scanouts.
 	if (!mainWindow) return;
 	static bool wasPublished = false;
-	if (!swkbd_hasKeyboardInputHook())
+	if (!swkbd_shouldMirrorKeyboard())
 	{
 		if (wasPublished) cemuLog_log(LogType::Force, "drcd keyboard overlay ended; resuming GamePad scanout");
 		wasPublished = false;

@@ -1147,7 +1147,7 @@ void VulkanRenderer::PublishGamePadReadback()
 		--m_pendingGamePadReadbacks;
 		if (!newest || slot.queuedAt > newest->queuedAt) newest = &slot;
 	}
-	if (!newest || !newest->session.first || newest->session != BaristaAppHook::CaptureSession() || swkbd_hasKeyboardInputHook()) return;
+	if (!newest || !newest->session.first || newest->session != BaristaAppHook::CaptureSession() || swkbd_shouldMirrorKeyboard()) return;
 	const auto& slot = *newest;
 	auto& stats = CaptureTiming();
 	const auto started = stats.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

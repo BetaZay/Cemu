@@ -59,6 +59,16 @@ sends the title's GamePad screen when it runs. **Settings → Use motion** is on
 by default for this input device. Games receive its gyroscope and accelerometer
 through the emulated Wii U GamePad.
 
+On Windows and Linux, games that open a Wii U text entry form can use
+Barista's touch keyboard. Start a session with GamePad video and enable the
+bridge before the game opens the form. Tap **Done** or press **+** to submit.
+**Cancel** or **HOME** returns to Cemu's keyboard without confirming the form.
+Typing locally also dismisses the GamePad prompt. If Barista is busy or
+disconnects, continue on the computer. Both input forms and keyboard-only
+prompts support the GamePad. For keyboard-only prompts Cemu writes the
+confirmed text to the game's receiver and notifies it once on submission.
+Local editing still delivers individual changes.
+
 Open the game's amiibo screen and hold the figure against the GamePad's NFC reader.
 Cemu starts the reader when the game requests detection and renews a timed-out
 scan while the game is still waiting. Keep the same figure on the reader until
@@ -149,9 +159,9 @@ cmake --build build --target CemuBaristaLinuxNfcTests
 /usr/bin/python3 src/Common/test_barista_linux_nfc.py ./build/src/Common/CemuBaristaLinuxNfcTests
 ```
 
-The Linux motion test runs a local AppHook peer and checks the values returned
-by Cemu's Wii U motion handler, including sequence rollover and reconnect.
-From the Cemu checkout, run:
+The Linux AppHook test uses a local peer to check motion, NFC, reconnects
+and keyboard prompts. It covers UTF-16 limits, submission, cancellation,
+busy replies and stale results. Run these commands from the Cemu checkout.
 
 ```sh
 cmake --build build --target CemuBaristaAppHookMotionTests

@@ -159,13 +159,11 @@ class AppHook::Impl
             reason.assign(reinterpret_cast<const char *>(record.data() + 16), size - 16);
             return false;
         }
-        else if (type == KeyboardReply && size >= 20 && get(record.data() + 16) <= 2 && results.size() < 16)
+        else if (type == KeyboardReply && results.size() < 16)
         {
-            KeyboardResult result{get(record.data() + 8), static_cast<KeyboardOutcome>(get(record.data() + 16)),
-                                  std::string(reinterpret_cast<const char *>(record.data() + 20), size - 20)};
-            std::vector<uint32_t> chars;
-            if (!result.id || !Utf8Characters(result.text, chars) || chars.size() > 1024 ||
-                (result.outcome != KeyboardOutcome::Submitted && !result.text.empty()))
+            KeyboardResult result;
+            if (!DecodeKeyboardResult(get(record.data() + 8), get(record.data() + 12),
+                                      std::span(record).subspan(16, size - 16), result))
                 return false;
             results.push_back(std::move(result));
         }
@@ -428,7 +426,8 @@ bool AppHook::read_input(std::array<uint8_t, 128> &report, GamePadMotion& motion
 bool AppHook::request_keyboard(const KeyboardRequest &r)
 {
     std::lock_guard lock(m_impl->mutex);
-    if (!m_impl->linked || !ValidKeyboard(r) || m_impl->commands.size() >= 16)
+    // Reserve a slot for cancelling this prompt, even during rapid replacements.
+    if (!m_impl->linked || !ValidKeyboard(r) || m_impl->commands.size() >= 15)
         return false;
     m_impl->commands.push_back({r, false, 0});
     SetEvent(m_impl->work.get());

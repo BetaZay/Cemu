@@ -99,7 +99,7 @@ bool LatteHandleOSScreen_DRC()
 	auto* texture = osScreenDRCTex[bufferIndexDRC]->baseTexture;
 	LatteTexture_ReloadData(texture);
 	// OSScreen presents its CPU framebuffer directly, bypassing the GX2 scanout hook.
-	if (!swkbd_hasKeyboardInputHook() && BaristaAppHook::WantsFrame("OSScreen"))
+	if (!swkbd_shouldMirrorKeyboard() && BaristaAppHook::WantsFrame("OSScreen"))
 		g_renderer->CaptureDrcdFrame(texture->baseView);
 
 	// GamePad screen

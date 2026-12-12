@@ -31,6 +31,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr size_t chunk = 16384, max_audio = 9600, frame_bytes = 864 * 480 * 3 / 2;
 enum Type : uint32 { Video = 1, Idle = 2, Active = 3, Pcm = 4, Input = 5, Reject = 6,
+	KeyboardOpen = barista::api::mug::KeyboardOpen, KeyboardCancel = barista::api::mug::KeyboardCancel,
+	KeyboardReply = barista::api::mug::KeyboardReply,
 	NfcCaps = 11, NfcScan = 12, NfcWrite = 13, NfcCancel = 14, NfcResult = 15 };
 constexpr uint32 nfcCapability = 0x3143464e; // NFC1, in the Active record's offset
 constexpr uint32 canScan = 1, canWrite = 2;
@@ -179,6 +181,32 @@ public:
 		r = in;
 		return true;
 	}
+	bool requestKeyboard(const barista::api::KeyboardRequest& request)
+	{
+		if (!barista::api::mug::ValidKeyboard(request)) return false;
+		std::lock_guard lock(m);
+		// Reserve one slot to dismiss the current prompt even during rapid replacements.
+		if (!linked || stopping || keyboardCommands.size() >= 15) return false;
+		keyboardCommands.push_back({request, false});
+		return true;
+	}
+	void cancelKeyboard(uint32 id)
+	{
+		std::lock_guard lock(m);
+		if (!id || !linked || stopping || keyboardCommands.size() >= 16) return;
+		barista::api::KeyboardCommand command;
+		command.request.id = id;
+		command.cancel = true;
+		keyboardCommands.push_back(std::move(command));
+	}
+	bool readKeyboardResult(barista::api::KeyboardResult& result)
+	{
+		std::lock_guard lock(m);
+		if (keyboardResults.empty()) return false;
+		result = std::move(keyboardResults.front());
+		keyboardResults.pop_front();
+		return true;
+	}
 
 	uint64 get_frames_sent() const { return frames_sent.load(); }
 	uint64 get_audio_chunks_sent() const { return audio_chunks_sent.load(); }
@@ -239,6 +267,17 @@ public:
 	}
 
 private:
+	bool sendKeyboard(int fd, std::span<const barista::api::KeyboardCommand> commands)
+	{
+		for (const auto& command : commands)
+		{
+			auto body = command.cancel ? std::vector<uint8>{} : barista::api::mug::EncodeKeyboard(command.request);
+			if (!sendp(fd, command.cancel ? KeyboardCancel : KeyboardOpen, command.request.id, 0, body))
+				return false;
+		}
+		return true;
+	}
+
 	bool sendNfc(int fd)
 	{
 		std::lock_guard lock(nfcMutex);
@@ -345,9 +384,11 @@ private:
 		{
 			Rgb f, l;
 			std::vector<uint8> p;
+			std::vector<barista::api::KeyboardCommand> commands;
 			bool a;
 			{
 				std::lock_guard z(m);
+				commands.swap(keyboardCommands);
 				f = std::move(pending);
 				pending = {};
 				if (sent_logo != logo_rev) { l = logo; sent_logo = logo_rev; }
@@ -366,7 +407,7 @@ private:
 				if (!sendp(fd, Active, barista::api::mug::MotionCapability, nfcCapability, q)) break;
 				beat = Clock::now() + std::chrono::milliseconds(100);
 			}
-			if (!sendNfc(fd)) break;
+			if (!sendKeyboard(fd, commands) || !sendNfc(fd)) break;
 			if (!l.b.empty() && !sendf(fd, Idle, ++id, i420(l))) break;
 			if (!f.b.empty())
 			{
@@ -388,6 +429,15 @@ private:
 				if (n >= 16 && n <= static_cast<ssize_t>(b.size()) && get(b.data()) == 0x3147554d)
 				{
 					const auto type = get(b.data() + 4);
+					if (type == KeyboardReply)
+					{
+						barista::api::KeyboardResult result;
+						if (!barista::api::mug::DecodeKeyboardResult(get(b.data() + 8), get(b.data() + 12),
+							std::span(b).subspan(16, static_cast<size_t>(n) - 16), result)) break;
+						std::lock_guard lock(m);
+						if (keyboardResults.size() >= 16) break;
+						keyboardResults.push_back(std::move(result));
+					}
 					if (type == NfcCaps && n == 20 && !get(b.data() + 8) && !get(b.data() + 12))
 						nfcFlags.store(get(b.data() + 16));
 					if (type == NfcResult)
@@ -422,6 +472,8 @@ private:
 			std::lock_guard lock(m);
 			linked = false;
 			input_time = {};
+			keyboardCommands.clear();
+			keyboardResults.clear();
 		}
 		{
 			std::lock_guard lock(nfcMutex);
@@ -493,6 +545,8 @@ private:
 	mutable std::mutex m;
 	Rgb pending, logo;
 	std::deque<sint16> audio;
+	std::vector<barista::api::KeyboardCommand> keyboardCommands;
+	std::deque<barista::api::KeyboardResult> keyboardResults;
 	std::array<uint8, 128> in{};
 	Clock::time_point input_time{};
 	BaristaAppHook::MotionTracker motionTracker;
@@ -522,6 +576,9 @@ public:
 	}
 	void pcm(std::span<const sint16> samples) { hook.submit_pcm(samples); }
 	bool input(std::array<uint8, 128>& report) const { return hook.read_input(report); }
+	bool requestKeyboard(const barista::api::KeyboardRequest& request) { return hook.request_keyboard(request); }
+	void cancelKeyboard(uint32 id) { hook.cancel_keyboard(id); }
+	bool readKeyboardResult(barista::api::KeyboardResult& result) { return hook.read_keyboard_result(result); }
 	std::string get_rejection_reason() const { return hook.rejection_reason(); }
 private:
 	BaristaAppHook::MotionTracker motionTracker;
@@ -850,6 +907,35 @@ std::pair<uint64, uint64> CaptureSession()
 		return {b->captureId, b->connectionRevision()};
 #endif
 	return {};
+}
+
+bool RequestKeyboard(uint32 id, const std::string& title, const std::string& initialText, uint32 maxCharacters, bool password)
+{
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	if (auto b = bridge.load(); game && s_enabled && b)
+		return b->requestKeyboard({id, title, initialText, maxCharacters, password});
+#endif
+	return false;
+}
+
+void CancelKeyboard(uint32 id)
+{
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	if (auto b = bridge.load()) b->cancelKeyboard(id);
+#endif
+}
+
+bool ReadKeyboardResult(KeyboardResult& result)
+{
+#if BOOST_OS_LINUX || BOOST_OS_WINDOWS
+	barista::api::KeyboardResult reply;
+	if (auto b = bridge.load(); b && b->readKeyboardResult(reply))
+	{
+		result = {reply.id, static_cast<KeyboardOutcome>(reply.outcome), std::move(reply.text)};
+		return true;
+	}
+#endif
+	return false;
 }
 
 #if BOOST_OS_LINUX

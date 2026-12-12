@@ -39,6 +39,19 @@ bool ReadInput(std::array<uint8, 128>& report);
 MotionSample ReadMotion();
 // Reads one GamePad touchscreen contact in normalized screen coordinates.
 bool ReadTouch(float& x, float& y);
+
+// Prompts use nonzero IDs unique to the connection. Poll replies on the emulation thread.
+enum class KeyboardOutcome { Submitted, Cancelled, Busy };
+struct KeyboardResult
+{
+	uint32 id{};
+	KeyboardOutcome outcome = KeyboardOutcome::Cancelled;
+	std::string text;
+};
+bool RequestKeyboard(uint32 id, const std::string& title, const std::string& initialText, uint32 maxCharacters, bool password);
+void CancelKeyboard(uint32 id);
+bool ReadKeyboardResult(KeyboardResult& result);
+
 #if BOOST_OS_LINUX || BOOST_OS_WINDOWS
 struct AmiiboScanResult
 {

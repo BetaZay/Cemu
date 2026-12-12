@@ -986,7 +986,7 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 		return;
 	}
 
-	if ((renderTarget & RENDER_TARGET_DRC) && !swkbd_hasKeyboardInputHook() && BaristaAppHook::WantsFrame("GX2"))
+	if ((renderTarget & RENDER_TARGET_DRC) && !swkbd_shouldMirrorKeyboard() && BaristaAppHook::WantsFrame("GX2"))
 	{
 		LatteTexture_UpdateDataToLatest(texView->baseTexture);
 		LatteTC_MarkTextureStillInUse(texView->baseTexture);
